@@ -20,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
@@ -805,16 +806,39 @@ def describe_environment(deep, details, width, color):
 @contextmanager
 def temporary_screen(enabled):
     tput = shutil.which("tput") if enabled else None
-    if tput:
-        enter, leave = (optional_output([tput, capability]) for capability in ("smcup", "rmcup"))
-        if enter and leave:
-            try:
-                print(enter, end="", flush=True)
-                yield True
-            finally:
-                print(leave, end="", flush=True)
+    if not tput:
+        yield False
+        return
+    enter, leave = (optional_output([tput, capability]) for capability in ("smcup", "rmcup"))
+    if not enter or not leave:
+        yield False
+        return
+    terminal = sys.stdout.fileno()
+    settings = None
+    with suppress(OSError, termios.error):
+        if os.tcgetpgrp(terminal) == os.getpgrp():
+            settings = termios.tcgetattr(terminal)
+    if settings is None:
+        yield False
+        return
+    quiet = settings[:]
+    quiet[3] &= ~(termios.ECHO | termios.ECHONL)
+    try:
+        try:
+            termios.tcsetattr(terminal, termios.TCSANOW, quiet)
+        except (OSError, termios.error):
+            settings = None
+            yield False
             return
-    yield False
+        try:
+            print(enter, end="", flush=True)
+            yield True
+        finally:
+            print(leave, end="", flush=True)
+    finally:
+        if settings is not None:
+            with suppress(OSError, termios.error):
+                termios.tcsetattr(terminal, termios.TCSAFLUSH, settings)
 
 
 @contextmanager
