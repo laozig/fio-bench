@@ -28,7 +28,7 @@ MIB = 1024 ** 2
 GIB = 1024 * MIB
 PRESETS = {"quick": (GIB, 10, 0), "compare": (4 * GIB, 30, 5),
            "sweep": (GIB, 5, 0), "sustained": (4 * GIB, 60, 0),
-           "db": (GIB, 15, 2), "deep": (4 * GIB, 10, 0)}
+           "db": (GIB, 15, 2), "deep": (2 * GIB, 10, 0)}
 PROFILE_TITLES = {"quick": "快测", "compare": "复测", "sweep": "块大小扫描",
                   "sustained": "持续吞吐", "db": "数据库 I/O", "deep": "完整深测"}
 SWEEP_BLOCKS = (4096, 16384, 65536, 262144, MIB)
@@ -846,7 +846,7 @@ def print_sustained_write(edges, width, color):
         field("", f"变化 {change}", width, color)
 
 
-def print_highlights(summary, plots, width, color):
+def print_highlights(summary, edges, width, color):
     section("四", "性能一览", color)
     q1 = WORKLOADS[0]
     values = (result_value(summary, q1.job_name(direction), "p99_ms") for direction, _ in DIRECTIONS)
@@ -855,9 +855,8 @@ def print_highlights(summary, plots, width, color):
     if "DB_SYNC" in summary:
         sync = result_value(summary, "DB_SYNC", "sync_p99_ms")
         field("保存延迟", f"{format_number(sync)} ms" if sync is not None else "无有效样本", width, color)
-    write_plot = next((plot for plot in plots if plot["direction"] == "write"), None)
-    if write_plot is not None:
-        print_sustained_write(write_plot["edges"], width, color)
+    if "write" in edges:
+        print_sustained_write(edges["write"], width, color)
     print(styled("延迟为 P99：约 99% 的操作在所示时间内完成，越低越好。", MUTED, color))
 
 
@@ -895,21 +894,16 @@ def items_for(plan):
             yield case.result_key(direction), case.title + suffix
 
 
-def format_number(value):
+def format_number(value, digits=3):
     if value is None:
         return "—"
-    digits = 6 if 0 < abs(value) < 0.01 else 3
+    if 0 < abs(value) < 1:
+        digits = 6 if abs(value) < 0.01 else 3
     return f"{value:,.{digits}f}".rstrip("0").rstrip(".")
 
 
-def thin(points, count):
-    if len(points) <= count:
-        return points
-    return [points[round(index * (len(points) - 1) / (count - 1))] for index in range(count)]
-
-
-def make_plots(plan, samples, traces):
-    plots = []
+def sustained_edges(plan, traces):
+    edges = {}
     for case in plan:
         if not case.trace:
             continue
@@ -918,59 +912,69 @@ def make_plots(plan, samples, traces):
         for series in traces.get(case.name, []):
             for second, rate in series:
                 buckets.setdefault(second, []).append(rate)
-        points = [[second, round(statistics.median(rates), 2)] for second, rates in sorted(buckets.items())]
-        window = min(10, len(points) // 2)
-        edges = None
-        if window < 2:
-            note = "有效秒采样不足，不能判断是否降速。"
-        else:
-            early = statistics.mean(rate for _, rate in points[:window])
-            late = statistics.mean(rate for _, rate in points[-window:])
-            edges = (early, late)
-            note = f"首/尾 {window} 个有效样本均值：{format_number(early)} / {format_number(late)} MB/s"
-        if any("io_bytes" in run for run in samples.get(case.name, [])):
-            total = sum(run.get("io_bytes", 0) for run in samples[case.name])
-            note += f" · 统计期逻辑 I/O {format_size(total)}"
-        plots.append({"title": "持续读取 · MB/s" if direction == "read" else "持续写入 · MB/s",
-                      "direction": direction, "edges": edges, "note": note, "points": thin(points, 60)})
-    return plots
+        rates = [round(statistics.median(values), 2) for _, values in sorted(buckets.items())]
+        window = min(10, len(rates) // 2)
+        edges[direction] = (statistics.mean(rates[:window]), statistics.mean(rates[-window:])) if window >= 2 else None
+    return edges
 
 
-def print_extra_tables(plan, summary, plots, width, color):
+def print_block_speeds(summary, color):
+    section("附", "不同块大小的读写速度", color)
+    print("  块大小：一次读写的数据量。")
+    print("  顺序读写，最多并行 4 个请求。")
+    print("  块大小  读 MB/s 写 MB/s")
+    for block in SWEEP_BLOCKS:
+        read, write = (format_number(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s"), 1)
+                       for direction, _ in DIRECTIONS)
+        print(f"  {format_size(block):>7} {read:>7} {write:>7}")
+
+
+def print_sustained_speeds(edges, width, color):
+    section("附", "长时间读写会不会变慢", color)
+    print("  对比开头和结尾的平均速度。")
+    for direction, label in (("read", "读取"), ("write", "写入")):
+        pair = edges.get(direction)
+        if pair is None:
+            field_parts(label, ["样本不足，无法比较"], width, color)
+            continue
+        first, last = pair
+        parts = [f"开头 {format_number(first, 1)} MB/s", f"结尾 {format_number(last, 1)} MB/s"]
+        if first:
+            change = round(100 * (last / first - 1), 1)
+            trend = f"{'上升' if change > 0 else '下降'} {abs(change):.1f}%"
+            parts.append(trend if change else "首尾基本相同")
+        field_parts(label, parts, width, color)
+
+
+def completion_time(value):
+    return f"约 99% 在 {format_number(value)} ms 内完成" if value is not None else "无有效延迟样本"
+
+
+def print_database_results(summary, width, color):
+    section("附", "数据库式读写与保存", color)
+    print("  混合访问：每次 4 KiB，约七成读、三成写。")
+    for key, label in (("DB_MIX_READ", "读取"), ("DB_MIX_WRITE", "写入"), ("DB_SYNC", "同步写入")):
+        if key == "DB_SYNC":
+            print("\n  保存测试：每写 4 KiB 就要求系统同步一次。")
+        speed = result_value(summary, key, "mb_s")
+        iops = result_value(summary, key, "iops")
+        if speed is None or iops is None:
+            field(label, "无有效样本", width, color)
+            continue
+        parts = [f"{format_number(speed, 1)} MB/s", f"{iops:,.0f} 次/秒"]
+        if key != "DB_SYNC":
+            parts.append(completion_time(result_value(summary, key, "p99_ms")))
+        field_parts(label, parts, width, color)
+    field_parts("同步等待", [completion_time(result_value(summary, "DB_SYNC", "sync_p99_ms"))], width, color)
+
+
+def print_extra_tables(plan, summary, edges, width, color):
     if any(case.group == "sweep" for case in plan):
-        bars = [[format_size(block), *(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
-                                       for direction, _ in DIRECTIONS)] for block in SWEEP_BLOCKS]
-        section("附", "块大小扫描 · 顺序 Q4 · MB/s", color)
-        peak = max((value or 0 for row in bars for value in row[1:]), default=1)
-        length = min(12, max(3, (width - 48) // 2))
-        for label, read, write in bars:
-            print(f"  {label:>7}", end="")
-            for name, value, accent in (("读", read, CYAN), ("写", write, YELLOW)):
-                if value is None:
-                    continue
-                filled = max(1, round(length * value / peak)) if value and peak else 0
-                bar = styled("█" * filled, accent, color) + styled("░" * (length - filled), MUTED, color)
-                print(f"  {name} {bar} {format_number(value):>9}", end="\n" if width < 60 else "")
-            if width >= 60:
-                print()
-    if plots:
-        section("附", "持续吞吐 · 顺序 1 MiB/Q8", color)
-        for plot in plots:
-            values = [value for _, value in thin(plot["points"], min(38, width - 4))]
-            peak = max(values, default=0) or 1
-            spark = "".join("▁▂▃▄▅▆▇█"[round(7 * value / peak)] for value in values)
-            print(f"  {styled(plot['title'], CYAN, color)}  {styled(spark, GREEN, color)}".rstrip())
-            print(f"    {plot['note']}")
-    db_cases = [case for case in plan if case.group == "db"]
-    if db_cases:
-        section("附", "数据库 I/O", color)
-        metrics = ("mb_s", "iops", "p95_ms", "p99_ms", "sync_p99_ms")
-        for key, title in items_for(db_cases):
-            speed, iops, p95, p99, sync = (format_number(result_value(summary, key, metric)) for metric in metrics)
-            print(f"  {styled(title, CYAN, color)}")
-            print(f"    {speed} MB/s · {iops} IOPS · 完成延迟 P95/P99 {p95}/{p99} ms")
-            if key == "DB_SYNC":
-                print(f"    fdatasync P99：{sync + ' ms' if sync != '—' else '无有效样本'}")
+        print_block_speeds(summary, color)
+    if edges:
+        print_sustained_speeds(edges, width, color)
+    if any(case.group == "db" for case in plan):
+        print_database_results(summary, width, color)
 
 
 def format_written(plan, written):
@@ -1083,13 +1087,13 @@ def main():
     elapsed = time.monotonic() - started
     summary = summarize(samples)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
-    plots = make_plots(plan, samples, traces)
+    edges = sustained_edges(plan, traces)
     if any(case.group == "core" for case in plan):
         print_report(summary, color, width)
-        print_highlights(summary, plots, width, color)
+        print_highlights(summary, edges, width, color)
         if args.details or args.repeats > 1:
             print_details(summary, args.repeats, color)
-    print_extra_tables(plan, summary, plots, width, color)
+    print_extra_tables(plan, summary, edges, width, color)
     if changes:
         print_comparison(changes, color)
     rule(width, color)

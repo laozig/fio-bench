@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/laozig/fio-bench/main/run | bash
 
 内存用量按 Linux 报告的总量与可用量估算，不代表容器配额。气球驱动是否可见、KSM 是否扫描，仅是本机状态，不能判断宿主机是否超开或正回收内存。
 
-只测系统根文件系统 `/`，不受当前目录影响。脚本选择同一文件系统上可写的目录（通常是 `/var/tmp`），不会测试其他挂载盘，也不会把另挂的内存盘当成系统盘。
+只测系统根文件系统 `/`，不受当前目录影响。脚本选择同一文件系统上可写的目录（通常是 `/var/tmp`），不会测试其他挂载盘，也不会把另挂的内存盘当成系统盘。深测使用 2 GiB 临时文件，含安全余量需约 2.2 GiB 可用空间。
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺少依赖时可运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，但系统根文件系统需要有可写目录和足够空间。终端分段与速率色条参考 [HardwareQuality](https://github.com/xykt/HardwareQuality)。
 
@@ -25,6 +25,8 @@ curl -fsSL https://raw.githubusercontent.com/laozig/fio-bench/main/run | bash
 测速结果只在终端显示，不上传，不生成网页链接、离线报告或 JSON 归档。fio 的 JSON 通过管道读入内存；`sustained` 和 `deep` 的吞吐采样暂存在 `/dev/shm`（须为 `tmpfs`），读取后即清理。测速所需的临时测试文件结束时自动清理。
 
 性能一览用小块延迟（4 KiB/Q1 随机读写 P99）看响应。深测还显示保存延迟（仅计 `fdatasync` 等待）和持续写入的首段 → 末段吞吐及变化百分比。P99 表示约 99% 的操作在所示时间内完成；延迟越低越好。
+
+深测附表对比不同块大小（每次读写的数据量）的速度，以及持续读写在开头和结尾的平均速度。数据库式测试不需要安装数据库：混合读写以每秒次数和完成时间看小块访问，保存测试单独显示每次写入后的同步等待时间。
 
 深测在已安装 `sysbench` 时额外显示短时内存顺序读写速度和 1 MiB 块平均耗时，不计入 22 项磁盘测试，也不会自动安装软件。结果可能受缓存影响，块耗时不是 DRAM 单次访问延迟。
 
@@ -35,9 +37,9 @@ curl -fsSL https://raw.githubusercontent.com/laozig/fio-bench/main/run | bash
 | `quick` | 4 KiB 随机 Q1/Q32、1 MiB 顺序 Q1/Q8 | 1 GiB，8 项 × 10 秒 |
 | `compare` | 相同 8 项，固定每轮随机种子 | 4 GiB，每项 5 秒预热 + 30 秒统计 |
 | `sweep` | 顺序 Q4 的读写对照：4/16/64/256 KiB 和 1 MiB | 1 GiB，10 项 × 5 秒 |
-| `sustained` | 1 MiB/Q8 顺序读写，绘制每秒吞吐、比较首尾采样、统计逻辑 I/O 量 | 4 GiB，2 项 × 60 秒 |
+| `sustained` | 1 MiB/Q8 顺序读写，对比开头和结尾的平均速度 | 4 GiB，2 项 × 60 秒 |
 | `db` | 4 KiB/Q8 随机读写（目标 70/30）；另测 4 KiB/Q1 缓冲写 + `fdatasync` 的同步 P99 | 1 GiB，每项 2 秒预热 + 15 秒统计 |
-| `deep` | 快测 + 块大小扫描 + 持续读写 + 数据库 I/O | 4 GiB，22 项，约 4 分 44 秒另计预写与启动开销 |
+| `deep` | 快测 + 块大小扫描 + 持续读写 + 数据库 I/O | 2 GiB，22 项，约 4 分 44 秒另计预写与启动开销 |
 
 自动化可传入参数跳过菜单，例如：
 
