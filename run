@@ -71,6 +71,6 @@
             0) exit 0 ;;
         esac
     fi
-    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/76855fe178803dfc608e52beb7a3a678ad2e7392/fio-bench.sh') || exit "$?"
+    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/46fc8bd6b1b7ef2269543edba6d8094acc250549/fio-bench.sh') || exit "$?"
     exec bash -c "$payload" fio "$@"
 }
