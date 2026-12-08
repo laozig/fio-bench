@@ -6,9 +6,6 @@ fi
 
 exec python3 - "${0##*/}" "$@" <<'PYTHON'
 import argparse
-import base64
-import gzip
-import io
 import json
 import math
 import os
@@ -21,7 +18,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,126 +45,6 @@ RESET = "\033[0m"
 ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
 FIELD_WIDTH = 12
 TABLE_LABEL_WIDTH = 9
-VIEWER_URL = "https://laozig.github.io/fio-bench/"
-VIEWER_HTML = r'''<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>FIO · 磁盘性能报告</title>
-<style>
-:root{color-scheme:dark;--bg:#0b111b;--panel:#121c2c;--line:#26374b;--ink:#e8f3ff;--muted:#9fb0c6;--read:#44d7e6;--write:#f7b96b}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#172d43,var(--bg) 48%);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
-main{max-width:1000px;margin:auto;padding:clamp(16px,4vw,45px)}header{margin-bottom:22px}h1{font-size:clamp(28px,6vw,45px);line-height:1.2;margin:.25em 0}h2{font-size:19px;margin:0 0 12px}
-.kicker{color:var(--read);font-weight:700;letter-spacing:.16em}.muted,footer{color:var(--muted)}footer{font-size:13px;padding-top:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:18px}.tile,section{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px 17px}.tile strong{display:block;font-size:24px;color:var(--read);overflow-wrap:anywhere}
-section{margin-bottom:14px;overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}th{color:var(--read);font-size:13px}tr:last-child td{border:0}
-.bar-row{display:grid;grid-template-columns:62px minmax(65px,1fr) minmax(65px,1fr);gap:8px;align-items:center;margin:8px 0}.track{position:relative;isolation:isolate;border-radius:5px;background:var(--bg);padding:4px 6px;overflow:hidden;font-size:12px;font-variant-numeric:tabular-nums}.fill{position:absolute;inset:0 auto 0 0;width:0;background:#176475;z-index:-1}.write .fill{background:#815526}
-svg{width:100%;height:auto;display:block;overflow:visible}.stroke-read{stroke:var(--read)}.stroke-write{stroke:var(--write)}.axis{fill:var(--muted);font:12px system-ui,sans-serif}.gridline{stroke:var(--line);stroke-width:1}
-</style>
-<main>
-<header><div class="kicker">FIO / STORAGE BENCHMARK</div><h1>磁盘性能报告</h1><div id="intro" class="muted">正在读取结果…</div></header>
-<div id="stats" class="grid"></div><div id="results"></div>
-<footer>网页仅解析链接中的成绩，不上传测试结果。分享链接即分享其中的数据。</footer>
-</main>
-<script type="text/plain" id="embedded">__FIO_EMBEDDED__</script>
-<script>
-const intro = document.getElementById('intro'), stats = document.getElementById('stats'), results = document.getElementById('results');
-const el = (tag, value, cls) => {
-  const node = document.createElement(tag);
-  if (value !== undefined) node.textContent = String(value);
-  if (cls) node.className = cls;
-  return node;
-};
-const svgEl = (tag, properties, value) => {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [key, item] of Object.entries(properties)) node.setAttribute(key, String(item));
-  if (value !== undefined) node.textContent = String(value);
-  return node;
-};
-const box = title => {
-  const section = el('section'); section.append(el('h2', title)); results.append(section); return section;
-};
-const number = value => Number.isFinite(value) && value >= 0 ? value : 0;
-const fmt = value => new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2}).format(number(value));
-function table(spec) {
-  const area = box(spec.title), grid = el('table'), head = el('thead'), labels = el('tr');
-  for (const label of spec.headers.slice(0, 9)) labels.append(el('th', label));
-  head.append(labels); grid.append(head);
-  const body = el('tbody');
-  for (const row of spec.rows.slice(0, 100)) {
-    const line = el('tr'); for (const value of row.slice(0, 9)) line.append(el('td', value ?? '—')); body.append(line);
-  }
-  grid.append(body); area.append(grid);
-}
-function bars(rows) {
-  if (!rows.length) return;
-  const area = box('块大小扫描 · MB/s');
-  area.append(el('div', '读（青） / 写（橙） · 全图使用相同比例', 'muted'));
-  const max = Math.max(1, ...rows.flatMap(row => row.slice(1).map(number)));
-  for (const [name, read, write] of rows) {
-    const row = el('div', undefined, 'bar-row'); row.append(el('span', name));
-    for (const [value, kind] of [[read, 'read'], [write, 'write']]) {
-      const bar = el('div', undefined, `track ${kind}`), fill = el('span', undefined, 'fill');
-      fill.style.width = `${number(value) / max * 100}%`;
-      bar.append(fill, el('span', value == null ? '—' : fmt(value))); row.append(bar);
-    }
-    area.append(row);
-  }
-}
-function trace(plot) {
-  const area = box(plot.title); area.append(el('div', plot.note, 'muted'));
-  const data = plot.points.slice(0, 100).filter(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite));
-  if (!data.length) return;
-  const end = Math.max(1, ...data.map(point => number(point[0]))), peak = Math.max(1, ...data.map(point => number(point[1])));
-  const chart = svgEl('svg', {viewBox:'0 0 560 146',role:'img','aria-label':'吞吐量随时间变化'});
-  for (const fraction of [0, .5, 1]) {
-    const height = 118 - 95 * fraction;
-    chart.append(svgEl('line', {x1:64,x2:546,y1:height,y2:height,class:'gridline'}));
-    chart.append(svgEl('text', {x:59,y:height+4,'text-anchor':'end',class:'axis'}, fmt(peak * fraction)));
-  }
-  chart.append(svgEl('text', {x:64,y:138,class:'axis'}, '0 s'));
-  chart.append(svgEl('text', {x:546,y:138,'text-anchor':'end',class:'axis'}, `${fmt(end)} s`));
-  const coords = data.map(([sec, value]) => [64 + number(sec) / end * 482, 118 - number(value) / peak * 95]);
-  const kind = plot.direction === 'write' ? 'stroke-write' : 'stroke-read';
-  chart.append(svgEl('polyline', {points:coords.map(point => point.join(',')).join(' '),class:kind,fill:'none','stroke-width':2.5,'stroke-linejoin':'round'}));
-  if (coords.length === 1) chart.append(svgEl('circle', {cx:coords[0][0],cy:coords[0][1],r:3,class:kind,fill:'currentColor'}));
-  area.append(chart);
-}
-async function unpack(token) {
-  if (!/^[gj]\.[A-Za-z0-9_-]{1,32768}$/.test(token)) throw Error('链接格式无效');
-  const encoded = token.slice(2).replace(/-/g,'+').replace(/_/g,'/');
-  const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0)), decoder = new TextDecoder();
-  if (token.startsWith('j.')) return JSON.parse(decoder.decode(bytes));
-  if (typeof DecompressionStream !== 'function') throw Error('请用新版浏览器或打开本地 report.html');
-  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-  let used = 0, output = '';
-  for (;;) {
-    const {done, value} = await reader.read(); if (done) break;
-    used += value.byteLength;
-    if (used > 262144) { await reader.cancel(); throw Error('报告过大'); }
-    output += decoder.decode(value, {stream:true});
-  }
-  return JSON.parse(output + decoder.decode());
-}
-async function show() {
-  const token = document.getElementById('embedded').textContent.trim() || location.hash.slice(1);
-  if (!token) { intro.textContent = '请打开测速脚本输出的完整报告链接（须包含 # 后的内容）。'; return; }
-  const data = await unpack(token);
-  if (!data || data.v !== 1 || !Array.isArray(data.tables)) throw Error('不支持的报告格式');
-  intro.textContent = `${data.created} · ${data.profile}${data.readOnly ? ' · 只读' : ''}${data.capped ? ' · 限写' : ''}`;
-  for (const [label, value] of [['测试项', data.jobs], ['实测用时', data.elapsed == null ? '—' : `${fmt(data.elapsed)} 秒`], ['逻辑写入（含预写）', data.written]]) {
-    const tile = el('div', undefined, 'tile'); tile.append(el('div', label, 'muted'),el('strong', value)); stats.append(tile);
-  }
-  if (Array.isArray(data.bars)) bars(data.bars.slice(0, 16));
-  if (Array.isArray(data.traces)) for (const plot of data.traces.slice(0, 8)) trace(plot);
-  for (const spec of data.tables.slice(0, 12)) table(spec);
-}
-show().catch(error => { intro.textContent = `无法打开报告：${error.message}`; });
-</script>
-</html>
-'''
 
 
 @dataclass(frozen=True)
@@ -241,13 +118,11 @@ def parse_size(text):
 def parse_args():
     parser = argparse.ArgumentParser(
         prog=sys.argv[1],
-        description="fio 快测、块大小扫描、持续曲线和数据库场景；不对裸设备测速。",
+        description="使用 fio 测试系统根文件系统，只读写临时普通文件，不对裸设备测速。",
         epilog="依赖：Linux、fio（libaio）、Python 3.7+、findmnt。"
         "测速会占用磁盘 I/O；文件大小不是累计写入量上限。",
         allow_abbrev=False,
     )
-    parser.add_argument("--dir", type=Path, metavar="DIR",
-                        help="测试哪个文件系统（默认当前目录）")
     parser.add_argument("--profile", choices=PRESETS, default="quick",
                         help="quick 快测 / compare 复测 / sweep 块大小 / sustained 长测 / db 数据库 / deep 全部 I/O")
     parser.add_argument("--size", type=parse_size, metavar="SIZE", help="覆盖预设文件大小，例如 2G")
@@ -255,48 +130,39 @@ def parse_args():
     parser.add_argument("--ramp", type=int, metavar="SEC", help="覆盖每项预热时间（秒，可为 0）")
     parser.add_argument("--repeats", type=int, default=1, metavar="N",
                         help="重复该档位的所有测试（默认 1；用 3 做复测）")
-    parser.add_argument("--keep-json", action="store_true", help="保存原始 JSON、参数、曲线和离线 report.html")
-    parser.add_argument("--json-dir", type=Path, metavar="DIR", help="将结果保存到指定父目录，隐含 --keep-json")
     parser.add_argument("--details", action="store_true", help="在主表之后显示 P95/P99 延迟详情")
     parser.add_argument("--health", action="store_true", help="只读查询目标磁盘的设备型号和 SMART（可选依赖 smartctl）")
-    parser.add_argument("--readonly", "--read-only", type=Path, metavar="FILE", help="仅从已有普通文件读取，不预写")
     parser.add_argument("--write-budget", type=parse_size, metavar="SIZE", help="逻辑写入总预算，含预写；限写项不预热")
     parser.add_argument("--baseline", type=Path, metavar="REPORT", help="与旧的归档目录或 summary.json 对比")
-    reports = parser.add_mutually_exclusive_group()
-    reports.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
-    reports.add_argument("--report", type=Path, metavar="REPORT", help="从已有归档生成网页和链接，不运行 fio")
-    parser.add_argument("--no-link", action="store_true", help="不打印可分享的网页报告链接")
-    parser.add_argument("--build-viewer", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
     parser.add_argument("--no-color", action="store_true", help="禁用颜色（重定向时自动禁用）")
     args = parser.parse_args(sys.argv[2:])
-    args.size_override, args.runtime_override, args.ramp_override = args.size, args.runtime, args.ramp
+    args.runtime_override, args.ramp_override = args.runtime, args.ramp
     size, runtime, ramp = PRESETS[args.profile]
     args.size = size if args.size is None else args.size
     args.runtime = runtime if args.runtime is None else args.runtime
     args.ramp = ramp if args.ramp is None else args.ramp
     if args.runtime < 1 or args.ramp < 0 or args.repeats < 1:
         parser.error("--runtime 和 --repeats 须大于 0，--ramp 须大于等于 0")
-    if args.readonly is not None and args.write_budget is not None:
-        parser.error("--readonly 与 --write-budget 不能同时指定")
-    if (args.diff or args.report) and args.baseline:
-        parser.error("--diff 或 --report 不与 --baseline 同时使用")
+    if args.diff and args.baseline:
+        parser.error("--diff 与 --baseline 不能同时指定")
     return args
 
 
-def resolve_target(args):
-    if args.readonly is not None:
-        args.readonly = args.readonly.resolve(strict=True)
-        if not args.readonly.is_file():
-            raise BenchError("--readonly 只接受已有普通文件，不接受目录或块设备")
-        source_size = args.readonly.stat().st_size
-        if args.size_override is None:
-            args.size = min(args.size, source_size // MIB * MIB)
-        if not MIB <= args.size <= source_size:
-            raise BenchError("只读文件须至少 1 MiB，且不能小于指定的 --size")
-        if args.dir and args.dir.resolve(strict=True) != args.readonly.parent:
-            raise BenchError("--readonly 已决定测试目标；请省略 --dir 或使用该文件的目录")
-        return args.readonly.parent
-    return (args.dir or Path.cwd()).resolve(strict=True)
+def system_test_directory():
+    root = Path("/")
+    root_device = root.stat().st_dev
+    candidates = [Path("/var/tmp"), Path("/tmp")]
+    with suppress(RuntimeError):
+        candidates.append(Path.home())
+    for candidate in (*candidates, root):
+        if not candidate.is_absolute():
+            continue
+        with suppress(OSError, RuntimeError):
+            directory = candidate.resolve(strict=True)
+            if directory.is_dir() and directory.stat().st_dev == root_device and os.access(directory, os.W_OK | os.X_OK):
+                return directory
+    raise BenchError("系统根文件系统没有可写的测速目录；请确认 /var/tmp 或用户目录位于该文件系统且可写")
 
 
 def build_plan(args):
@@ -323,10 +189,8 @@ def build_plan(args):
     if args.profile in ("db", "deep"):
         add("DB_MIX", "db", "4 KiB 混合读写 70/30", "randrw", 4096, 8, 15, 2)
         add("DB_SYNC", "db", "4 KiB 同步写", "write", 4096, 1, 15, 2, sync=True)
-    if args.readonly is not None:
-        cases = [case for case in cases if case.directions == ("read",)]
     if not cases:
-        raise BenchError("当前档位没有纯读项目；只读请使用 quick、sweep、sustained 或 deep")
+        raise BenchError("当前档位没有可运行的项目")
     if args.write_budget is not None:
         writers = [case for case in cases if "write" in case.directions]
         allocation = (args.write_budget - args.size) // (args.repeats * len(writers))
@@ -479,9 +343,9 @@ def device_health(source):
     return result
 
 
-def health_rows(health, include_model=False):
+def health_rows(health):
     rows = [["SMART", health["status"]]]
-    if include_model and health.get("model"):
+    if health.get("model"):
         rows.insert(0, ["设备型号", health["model"]])
     if "temperature_c" in health:
         rows.append(["温度", f"{health['temperature_c']} °C"])
@@ -502,17 +366,16 @@ def preflight(args, target, plan, color, width):
         raise BenchError(f"{fio} 不是预期的 Flexible I/O Tester（版本输出：{version!r}）")
     if not target.is_dir():
         raise BenchError(f"测试目标必须是目录：{target}")
-    subject = args.readonly or target
-    mounts = capture([paths["findmnt"], "--json", "--target", str(subject), "--output", "SOURCE,FSTYPE,TARGET"])
+    mounts = capture([paths["findmnt"], "--json", "--target", str(target), "--output", "SOURCE,FSTYPE,TARGET"])
     try:
         mount = json.loads(mounts)["filesystems"][0]
         source, filesystem, mountpoint = (mount[key] for key in ("source", "fstype", "target"))
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
-    disk = shutil.disk_usage(subject)
+    disk = shutil.disk_usage(target)
     free = disk.free
     required = args.size + max(128 * MIB, args.size // 10)
-    if args.readonly is None and free < required:
+    if free < required:
         raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     health = device_health(source) if args.health else None
@@ -526,7 +389,7 @@ def preflight(args, target, plan, color, width):
         field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
     section("二", "磁盘与挂载", color)
     field("测试设备", f"{source} · {filesystem}", width, color)
-    field("只读文件" if args.readonly else "测试目录", str(subject), width, color)
+    field("测试目录", str(target), width, color)
     field("挂载点", str(mountpoint), width, color)
     capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
     if display_width(capacity) <= width - FIELD_WIDTH:
@@ -538,33 +401,24 @@ def preflight(args, target, plan, color, width):
     usage = meter(disk.used, disk.total, min(16, max(4, width - FIELD_WIDTH - 10)), color)
     field("占用率", f"{usage}  {percent:.0f}%", width, color, "")
     if health:
-        for label, value in health_rows(health, include_model=True):
+        for label, value in health_rows(health):
             field(label, value, width, color)
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     jobs = len(plan) * args.repeats
     seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
     field("测试计划", f"{jobs} 项 · 约 {seconds}s（不含 fio 启动与预写）", width, color)
-    if args.readonly:
-        notice = "仅对已有文件发起读 I/O；不创建或预写测试数据。"
-    elif args.write_budget is not None:
+    if args.write_budget is not None:
         notice = f"逻辑写入上限 {format_size(args.write_budget)}（含预写，达到配额或时限即结束写入项）。"
     else:
         notice = "累计写入量可能远大于测试文件，请避开业务高峰。"
     print(styled(notice, YELLOW, color), flush=True)
-    return fio, version, mount, health
+    return fio, version
 
 
-def write_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def make_metadata(args, version, target, mount, plan, health):
+def make_metadata(args, version, plan):
     return {
-        "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "fio_version": version,
-        "target_dir": str(target),
-        "mount": mount,
         "profile": args.profile,
         "size_bytes": args.size,
         "runtime_seconds": args.runtime,
@@ -579,21 +433,9 @@ def make_metadata(args, version, target, mount, plan, health):
         "directions_in_order": [direction for direction, _ in DIRECTIONS],
         "workloads_in_order": [asdict(workload) for workload in WORKLOADS] if any(case.group == "core" for case in plan) else [],
         "tests": [asdict(case) for case in plan],
-        "read_only": args.readonly is not None,
+        "read_only": False,
         "write_budget_bytes": args.write_budget,
-        "health": health,
     }
-
-
-def archive_results(args, metadata):
-    if not args.keep_json and args.json_dir is None:
-        return None
-    parent = (args.json_dir or Path.cwd()).resolve()
-    parent.mkdir(parents=True, exist_ok=True)
-    archive = Path(tempfile.mkdtemp(prefix="fio-bench-results.", dir=parent))
-    print(f"结果目录：{archive}", flush=True)
-    write_json(archive / "metadata.json", metadata)
-    return archive
 
 
 def stop_fio(process):
@@ -607,34 +449,31 @@ def stop_fio(process):
         process.communicate()
 
 
-def run_job(fio, work, archive, size, name, label, options, read_only=False):
-    output = (archive or work) / f"{label}.json"
+def run_job(fio, work, size, name, label, options, read_only=False):
     command = [fio, *(["--readonly"] if read_only else []), f"--name={name}",
                "--filename=testfile", f"--size={size}", "--numjobs=1", "--eta=never",
-               "--output-format=json", f"--output={output}", *options]
+               "--output-format=json", *options]
     try:
-        with subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        with subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, errors="replace",
                               start_new_session=True) as process:
             try:
-                _, stderr = process.communicate()
+                stdout, stderr = process.communicate()
             except Interrupted:
                 stop_fio(process)
                 raise
     except OSError as error:
         raise BenchError(f"{label}：无法执行 fio：{error}") from error
     if stderr.strip():
-        if archive is not None:
-            (archive / f"{label}.stderr.log").write_text(stderr, encoding="utf-8")
         print(f"\n{label}：{stderr.strip()}", file=sys.stderr)
     if process.returncode:
         raise BenchError(f"{label}：fio 退出码 {process.returncode}")
     try:
-        job, = json.loads(output.read_text(encoding="utf-8"))["jobs"]
+        job, = json.loads(stdout)["jobs"]
         job_error = job["error"]
         if type(job_error) is not int:
             raise ValueError("jobs[0].error 不是整数")
-    except (KeyError, OSError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError) as error:
         raise BenchError(f"{label}：无效的 fio JSON：{error}") from error
     if job_error:
         raise BenchError(f"{label}：jobs[0].error={job_error}")
@@ -678,10 +517,10 @@ def read_metrics(job, direction, label, case):
         raise BenchError(f"{label}：缺少或无法读取 {direction} 统计：{error}") from error
 
 
-def read_trace(work, label, direction, archive):
+def read_trace(log_prefix, direction):
     indexes = {"read": 0, "write": 1}
     buckets = {}
-    for path in sorted(work.glob(f"{label}_bw*.log")):
+    for path in sorted(log_prefix.parent.glob(f"{log_prefix.name}_bw*.log")):
         with path.open(encoding="utf-8") as log:
             for line in log:
                 try:
@@ -690,13 +529,12 @@ def read_trace(work, label, direction, archive):
                     if second >= 1 and int(mode) == indexes[direction] and int(rate) >= 0:
                         buckets.setdefault(second, []).append(int(rate) * 1024 / 1_000_000)
                 except ValueError as error:
-                    raise BenchError(f"{label}：fio 吞吐日志格式无效：{error}") from error
-        if archive is not None:
-            shutil.move(str(path), str(archive / path.name))
+                    raise BenchError(f"{log_prefix.name}：fio 吞吐日志格式无效：{error}") from error
+        path.unlink()
     return [[second, statistics.mean(values)] for second, values in sorted(buckets.items())]
 
 
-def case_options(case, randomness, label):
+def case_options(case, randomness, trace_log):
     engine, direct = ("psync", 0) if case.sync else ("libaio", 1)
     options = [f"--rw={case.rw}", f"--bs={case.block_size}", f"--iodepth={case.depth}",
                f"--ioengine={engine}", f"--direct={direct}", f"--runtime={case.runtime}s",
@@ -709,35 +547,38 @@ def case_options(case, randomness, label):
         options.append("--rwmixread=70")
     if case.sync:
         options.append("--fdatasync=1")
-    if case.trace:
-        options.extend([f"--write_bw_log={label}", "--log_avg_msec=1000"])
+    if trace_log is not None:
+        options.extend([f"--write_bw_log={trace_log}", "--log_avg_msec=1000"])
     return options
 
 
-def benchmark(args, fio, target, archive, plan, color, width):
+def benchmark(args, fio, target, plan, color, width):
     samples, traces = {}, {}
     bytes_written = 0
     total_steps = args.repeats * len(plan)
-    with tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=target if args.readonly is None else None) as directory:
-        work = Path(directory)
-        if args.readonly:
-            (work / "testfile").symlink_to(args.readonly)
+    with ExitStack() as cleanup:
+        trace_dir = None
+        if any(case.trace for case in plan):
+            memory = Path("/dev/shm")
+            if not memory.is_dir() or capture(["findmnt", "-n", "-o", "FSTYPE", "--target", str(memory)]).strip() != "tmpfs":
+                raise BenchError("持续吞吐采样需要 /dev/shm 挂载为 tmpfs，以免结果落盘")
+            trace_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=memory)))
+        work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=target)))
+        if color:
+            print()
+            show_progress(0, total_steps, "准备测试文件", width)
         else:
-            if color:
-                print()
-                show_progress(0, total_steps, "准备测试文件", width)
-            else:
-                print("\n正在初始化测试文件...", flush=True)
-            prepared = run_job(fio, work, archive, args.size, "prepare", "prepare",
-                               ["--rw=write", f"--bs={MIB}", "--ioengine=libaio", "--direct=1",
-                                "--iodepth=8", "--end_fsync=1", "--create_on_open=1", "--fallocate=none"])
-            bytes_written = logical_bytes(prepared, "write", "prepare")
-            path = work / "testfile"
-            if bytes_written != args.size or not path.is_file() or path.stat().st_size != args.size:
-                raise BenchError("prepare：预写字节数或测试文件大小不符")
+            print("\n正在初始化测试文件...", flush=True)
+        prepared = run_job(fio, work, args.size, "prepare", "prepare",
+                           ["--rw=write", f"--bs={MIB}", "--ioengine=libaio", "--direct=1",
+                            "--iodepth=8", "--end_fsync=1", "--create_on_open=1", "--fallocate=none"])
+        bytes_written = logical_bytes(prepared, "write", "prepare")
+        path = work / "testfile"
+        if bytes_written != args.size or not path.is_file() or path.stat().st_size != args.size:
+            raise BenchError("prepare：预写字节数或测试文件大小不符")
         step = 0
         if not color:
-            print(f"{'只读模式' if args.readonly else '初始化完成'}。测试进度 · {total_steps} 项", flush=True)
+            print(f"初始化完成。测试进度 · {total_steps} 项", flush=True)
         for repeat in range(1, args.repeats + 1):
             randomness = (["--randrepeat=1", f"--randseed={repeat}"] if args.profile == "compare"
                           else ["--randrepeat=0"])
@@ -750,8 +591,9 @@ def benchmark(args, fio, target, archive, plan, color, width):
                     show_progress(step - 1, total_steps, title, width)
                 else:
                     print(f"  [{step:02d}/{total_steps:02d}]  {title}  …", end=" ", flush=True)
-                job = run_job(fio, work, archive, args.size, case.name, label,
-                              case_options(case, randomness, label), read_only=read_only)
+                trace_log = trace_dir / label if case.trace else None
+                job = run_job(fio, work, args.size, case.name, label,
+                              case_options(case, randomness, trace_log), read_only=read_only)
                 written = logical_bytes(job, "write", label)
                 bytes_written += written
                 if (read_only and written) or (case.limit and written > case.limit):
@@ -762,8 +604,8 @@ def benchmark(args, fio, target, archive, plan, color, width):
                     metrics = read_metrics(job, direction, label, case)
                     if metrics is not None:
                         samples.setdefault(case.result_key(direction), []).append(metrics)
-                if case.trace:
-                    traces.setdefault(case.name, []).append(read_trace(work, label, case.directions[0], archive))
+                if trace_log is not None:
+                    traces.setdefault(case.name, []).append(read_trace(trace_log, case.directions[0]))
                 if not color:
                     print("完成", flush=True)
     return samples, traces, bytes_written
@@ -880,8 +722,6 @@ def print_report(summary, args, color, width):
         heading = pad("FIO 测试", TABLE_LABEL_WIDTH) + "│".join(headings)
         print(styled(heading, BOLD + CYAN, color))
         for direction, label in DIRECTIONS:
-            if args.readonly and direction == "write":
-                continue
             cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
                      for workload, scale in zip(group, scales))
             print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
@@ -914,17 +754,6 @@ def format_number(value):
     return f"{value:,.{digits}f}".rstrip("0").rstrip(".")
 
 
-def scores_table(title, plan, summary, sync=False):
-    metrics = ["mb_s", "iops", "p95_ms", "p99_ms"]
-    headers = ["项目", "MB/s", "IOPS", "P95 ms", "P99 ms"]
-    if sync:
-        metrics.append("sync_p99_ms")
-        headers.append("fdatasync P99 ms")
-    rows = [[label, *(format_number(result_value(summary, key, metric)) for metric in metrics)]
-            for key, label in items_for(plan)]
-    return {"title": title, "headers": headers, "rows": rows}
-
-
 def thin(points, count):
     if len(points) <= count:
         return points
@@ -953,13 +782,14 @@ def make_plots(plan, samples, traces):
             total = sum(run.get("io_bytes", 0) for run in samples[case.name])
             note += f" · 统计期逻辑 I/O {format_size(total)}"
         plots.append({"title": "持续读取 · MB/s" if direction == "read" else "持续写入 · MB/s",
-                      "note": note, "direction": direction, "points": thin(points, 60)})
+                      "note": note, "points": thin(points, 60)})
     return plots
 
 
-def print_extra_tables(report, width, color):
-    bars = report["bars"]
-    if bars:
+def print_extra_tables(plan, summary, plots, width, color):
+    if any(case.group == "sweep" for case in plan):
+        bars = [[format_size(block), *(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
+                                       for direction, _ in DIRECTIONS)] for block in SWEEP_BLOCKS]
         section("附", "块大小扫描 · 顺序 Q4 · MB/s", color)
         peak = max((value or 0 for row in bars for value in row[1:]), default=1)
         length = min(12, max(3, (width - 48) // 2))
@@ -973,87 +803,29 @@ def print_extra_tables(report, width, color):
                 print(f"  {name} {bar} {format_number(value):>9}", end="\n" if width < 60 else "")
             if width >= 60:
                 print()
-    if report["traces"]:
+    if plots:
         section("附", "持续吞吐 · 顺序 1 MiB/Q8", color)
-        for plot in report["traces"]:
+        for plot in plots:
             values = [value for _, value in thin(plot["points"], min(38, width - 4))]
             peak = max(values, default=0) or 1
             spark = "".join("▁▂▃▄▅▆▇█"[round(7 * value / peak)] for value in values)
             print(f"  {styled(plot['title'], CYAN, color)}  {styled(spark, GREEN, color)}".rstrip())
             print(f"    {plot['note']}")
-    for table in report["tables"]:
-        if table["title"] == "数据库 I/O":
-            section("附", table["title"], color)
-            for title, speed, iops, p95, p99, sync in table["rows"]:
-                print(f"  {styled(title, CYAN, color)}")
-                print(f"    {speed} MB/s · {iops} IOPS · 完成延迟 P95/P99 {p95}/{p99} ms")
-                if title == "4 KiB 同步写":
-                    print(f"    fdatasync P99：{sync + ' ms' if sync != '—' else '无有效样本'}")
+    db_cases = [case for case in plan if case.group == "db"]
+    if db_cases:
+        section("附", "数据库 I/O", color)
+        metrics = ("mb_s", "iops", "p95_ms", "p99_ms", "sync_p99_ms")
+        for key, title in items_for(db_cases):
+            speed, iops, p95, p99, sync = (format_number(result_value(summary, key, metric)) for metric in metrics)
+            print(f"  {styled(title, CYAN, color)}")
+            print(f"    {speed} MB/s · {iops} IOPS · 完成延迟 P95/P99 {p95}/{p99} ms")
+            if key == "DB_SYNC":
+                print(f"    fdatasync P99：{sync + ' ms' if sync != '—' else '无有效样本'}")
 
 
-def b64url(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def make_report(plan, metadata, summary, samples, traces, elapsed, written, changes):
-    tables = []
-    read_only, budget = metadata["read_only"], metadata["write_budget_bytes"]
+def format_written(plan, written):
     warmup_writes = any(case.ramp and "write" in case.directions for case in plan)
-    written_text = "—" if written is None else ("≥ " if warmup_writes else "") + format_size(written)
-    settings = [["测试文件大小", format_size(metadata["size_bytes"])],
-                ["统计时长", " / ".join(str(value) for value in sorted({case.runtime for case in plan})) + " s"],
-                ["预热时长", " / ".join(str(value) for value in sorted({case.ramp for case in plan})) + " s"],
-                ["fio", metadata["fio_version"]], ["轮数", metadata["repeats"]]]
-    if warmup_writes:
-        settings.append(["逻辑写入量", "含预写，不含 fio 未计入的预热写入"])
-    if budget is not None:
-        settings.append(["逻辑写入预算", format_size(budget) + "（达配额或时限即结束写入项）"])
-    if read_only:
-        settings.append(["只读模式", "无需预写，不发起写 I/O"])
-    if any(case.sync for case in plan):
-        settings.append(["同步写", "psync / 缓冲写 + fdatasync（单独统计）"])
-    if metadata.get("health"):
-        tables.append({"title": "设备健康", "headers": ["指标", "值"], "rows": health_rows(metadata["health"])})
-    bars = []
-    for group, title in (("core", "FIO 读写成绩"), ("db", "数据库 I/O"),
-                         ("sweep", "块大小扫描明细 · 顺序 Q4"), ("sustained", "持续吞吐明细")):
-        cases = [case for case in plan if case.group == group]
-        if cases:
-            tables.append(scores_table(title, cases, summary, sync=group == "db"))
-        if group == "sweep" and cases:
-            bars = [[format_size(block), *(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
-                                           for direction, _ in DIRECTIONS)] for block in SWEEP_BLOCKS]
-    if changes:
-        tables.append(changes)
-    tables.append({"title": "测试参数", "headers": ["参数", "值"], "rows": settings})
-    stamp = metadata["started_at_utc"]
-    return {"v": 1, "profile": PROFILE_TITLES[metadata["profile"]], "created": stamp[0:16].replace("T", " ") + " UTC",
-            "jobs": len(plan) * metadata["repeats"], "elapsed": elapsed,
-            "readOnly": read_only, "capped": budget is not None, "written": written_text,
-            "tables": tables, "bars": bars, "traces": make_plots(plan, samples, traces)}
-
-
-def publish_report(report, archive, args, color):
-    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    html_path = archive / "report.html" if archive is not None else None
-    if html_path is not None:
-        with tempfile.TemporaryDirectory(prefix=".report.", dir=archive) as directory:
-            output = Path(directory) / html_path.name
-            output.write_text(VIEWER_HTML.replace("__FIO_EMBEDDED__", "j." + b64url(payload)), encoding="utf-8")
-            output.replace(html_path)
-    if not args.no_link:
-        compressed = io.BytesIO()
-        with gzip.GzipFile(fileobj=compressed, mode="wb", mtime=0) as stream:
-            stream.write(payload)
-        link = VIEWER_URL + "#g." + b64url(compressed.getvalue())
-        label = "打开网页报告"
-        if color:
-            label = f"\033]8;;{link}\033\\{label}\033]8;;\033\\"
-        print(f"{label}（复制完整链接）：")
-        print(link)
-    if html_path is not None:
-        print(f"离线网页：{html_path}")
-        print(f"JSON 归档：{archive}")
+    return ("≥ " if warmup_writes else "") + format_size(written)
 
 
 def load_report(path):
@@ -1129,28 +901,11 @@ def recorded_plan(metadata):
         return [TestCase(**case) for case in metadata["tests"]]
     return build_plan(argparse.Namespace(profile=metadata["profile"], runtime=metadata["runtime_seconds"],
                                          ramp=metadata["ramp_seconds"], runtime_override=None,
-                                         ramp_override=None, readonly=None, write_budget=None))
-
-
-def existing_report(args, color):
-    path = args.report.resolve(strict=True)
-    metadata, data = load_report(path)
-    try:
-        plan = recorded_plan(metadata)
-        metadata.setdefault("read_only", False)
-        metadata.setdefault("write_budget_bytes", None)
-        report = make_report(plan, metadata, data["summary"], data.get("samples", {}), data.get("traces", {}),
-                             data.get("elapsed_seconds"), data.get("write_bytes"), data.get("comparison"))
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
-        raise BenchError(f"归档格式不支持生成网页：{error}") from error
-    publish_report(report, path if path.is_dir() else path.parent, args, color)
+                                         ramp_override=None, write_budget=None))
 
 
 def main():
     args = parse_args()
-    if args.build_viewer:
-        print(VIEWER_HTML.replace("__FIO_EMBEDDED__", ""), end="")
-        return
     color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
              and os.environ.get("TERM", "dumb") != "dumb")
     width = max(26, min(92, shutil.get_terminal_size(fallback=(80, 24)).columns))
@@ -1163,46 +918,30 @@ def main():
             labels = [(key, key) for key in after[1]["summary"]]
         print_comparison(compare_scores(before[1]["summary"], after[1]["summary"], labels), color)
         return
-    if args.report:
-        existing_report(args, color)
-        return
-    target = resolve_target(args)
+    target = system_test_directory()
     plan = build_plan(args)
     baseline = load_report(args.baseline) if args.baseline else None
-    fio, version, mount, health = preflight(args, target, plan, color, width)
-    metadata = make_metadata(args, version, target, mount, plan, health)
+    fio, version = preflight(args, target, plan, color, width)
     if baseline:
-        require_matching_config(baseline[0], metadata)
-    archive = archive_results(args, metadata)
+        require_matching_config(baseline[0], make_metadata(args, version, plan))
+    started = time.monotonic()
     try:
-        started = time.monotonic()
-        try:
-            samples, traces, written = benchmark(args, fio, target, archive, plan, color, width)
-        finally:
-            if color:
-                print("\r\033[2K", end="", flush=True)
-        elapsed = time.monotonic() - started
-        summary = summarize(samples)
-        changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
-        report = make_report(plan, metadata, summary, samples, traces, elapsed, written, changes)
-        if archive is not None:
-            write_json(archive / "summary.json", {"summary": summary, "samples": samples, "traces": traces,
-                       "elapsed_seconds": elapsed, "write_bytes": written, "comparison": changes})
-        if any(case.group == "core" for case in plan):
-            print_report(summary, args, color, width)
-        print_extra_tables(report, width, color)
-        if changes:
-            print_comparison(changes, color)
-        rule(width, color)
-        mode = "（仅读）" if args.readonly else "（含预写）"
-        print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {report['jobs']} 项  ·  {elapsed:.1f} 秒{mode}")
-        field("逻辑写入", report["written"], width, color)
-        publish_report(report, archive, args, color)
-    except (BenchError, OSError, Interrupted) as error:
-        if archive is not None:
-            with suppress(OSError):
-                (archive / "error.log").write_text(f"{error}\n", encoding="utf-8")
-        raise
+        samples, traces, written = benchmark(args, fio, target, plan, color, width)
+    finally:
+        if color:
+            print("\r\033[2K", end="", flush=True)
+    elapsed = time.monotonic() - started
+    summary = summarize(samples)
+    changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
+    plots = make_plots(plan, samples, traces)
+    if any(case.group == "core" for case in plan):
+        print_report(summary, args, color, width)
+    print_extra_tables(plan, summary, plots, width, color)
+    if changes:
+        print_comparison(changes, color)
+    rule(width, color)
+    print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
+    field("逻辑写入", format_written(plan, written), width, color)
 
 
 signal.signal(signal.SIGINT, interrupt)
