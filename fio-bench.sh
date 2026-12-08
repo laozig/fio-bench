@@ -366,7 +366,9 @@ def device_health(source):
         nvme = data.get("nvme_smart_health_information_log") or {}
         temperature = nvme.get("temperature", (data.get("temperature") or {}).get("current"))
         wear = nvme.get("percentage_used")
-        if type(temperature) is int and -273 < temperature < 1000:
+        zero_is_unknown = (result["interface"] in ("VirtIO", "Hyper-V SCSI")
+                           or result["model"].casefold().startswith("qemu"))
+        if type(temperature) is int and -273 < temperature < 1000 and (temperature != 0 or not zero_is_unknown):
             result["temperature_c"] = temperature
         if type(wear) is int and 0 <= wear <= 255:
             result["wear_percent"] = wear

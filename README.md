@@ -18,7 +18,7 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run)
 
 只测系统根文件系统 `/`，不受当前目录影响。脚本选择同一文件系统上可写的目录（通常是 `/var/tmp`），不会测试其他挂载盘，也不会把另挂的内存盘当成系统盘。深测使用 2 GiB 临时文件，含安全余量需约 2.2 GiB 可用空间。
 
-「磁盘与挂载」默认显示可从根挂载源唯一识别到的设备型号和接口（如 NVMe、SATA、VirtIO）。已安装 `smartctl` 且可读取时，同时显示 SMART 状态、温度和设备报告的 NVMe 已用寿命。不可见的项目不显示；虚拟机中显示的是系统可见的虚拟设备，不推断宿主机硬盘。查询不安装软件、不调用 `sudo`。
+「磁盘与挂载」默认显示可从根挂载源唯一识别到的设备型号和接口（如 NVMe、SATA、VirtIO）。已安装 `smartctl` 且可读取时，同时显示 SMART 状态、温度和设备报告的 NVMe 已用寿命。不可见的项目不显示；QEMU、VirtIO 和 Hyper-V SCSI 虚拟盘上报的 `0 °C` 视为温度不可用，不推断宿主机硬盘温度。查询不安装软件、不调用 `sudo`。
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺少依赖时可运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，但系统根文件系统需要有可写目录和足够空间。终端分段与速率色条参考 [HardwareQuality](https://github.com/xykt/HardwareQuality)。
 
