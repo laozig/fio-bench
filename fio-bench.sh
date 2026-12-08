@@ -41,7 +41,6 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BOLD = "\033[1m"
 MUTED = "\033[90m"
-SUMMARY_BADGE = "\033[48;5;23m\033[97m"
 STORAGE_BADGE = "\033[48;5;250m\033[30m"
 RESET = "\033[0m"
 ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
@@ -289,8 +288,8 @@ def field_parts(label, parts, width, color):
             field(label if index == 0 else "", part, max(width, FIELD_WIDTH + display_width(part)), color)
 
 
-def meter(value, total, length, color):
-    filled = min(length, max(0, round(length * value / total))) if total else 0
+def meter(value, total, length, color, minimum=0):
+    filled = min(length, max(minimum, round(length * value / total))) if value and total else 0
     remaining = length - filled
     if not color:
         return "[" + "#" * filled + "." * remaining + "]"
@@ -868,8 +867,7 @@ def speed_cell(metrics, workload, scale, cell_width, color):
     return swatch(text[:fill], background, color) + styled(text[fill:], f"\033[{foreground}m", color)
 
 
-def print_details(summary, repeats, color):
-    section("附", "详细统计（P95 / P99 完成延迟，ms）", color)
+def print_details(summary, repeats):
     if repeats > 1:
         print("主表为各轮中位数；吞吐范围为各轮最小值–最大值。")
     for workload in WORKLOADS:
@@ -886,57 +884,9 @@ def print_details(summary, repeats, color):
             print(line)
 
 
-def highlight_pair(label, values, width, color):
-    left, right = values
-    if right == "—":
-        field(label, f"读 {left}", width, color)
-        return
-    if display_width(f"读  {left}    写  {right}") <= width - FIELD_WIDTH:
-        read_badge = styled(f" {left} ", SUMMARY_BADGE, color)
-        write_badge = styled(f" {right} ", SUMMARY_BADGE, color)
-        field(label, f"读{read_badge}  写{write_badge}", width, color, "")
-    else:
-        field(label, f"读 {left}", width, color)
-        field("", f"写 {right}", width, color)
-
-
-def print_sustained_write(edges, width, color):
-    if edges is None:
-        field("持续写入", "样本不足", width, color)
-        return
-    first, last = edges
-    change = f"{100 * (last / first - 1):+.0f}%" if first else ""
-    values = f"{format_number(first)} → {format_number(last)} MB/s"
-    if change:
-        values += f"（{change}）"
-    if display_width(values) <= width - FIELD_WIDTH:
-        field("持续写入", values, width, color)
-        return
-    speed_width = width - FIELD_WIDTH - 3
-    field("持续写入", f"首 {format_speed(first, speed_width)}", width, color)
-    field("", f"尾 {format_speed(last, speed_width)}", width, color)
-    if change:
-        field("", f"变化 {change}", width, color)
-
-
-def print_highlights(summary, edges, width, color):
-    section("四", "性能一览", color)
-    q1 = WORKLOADS[0]
-    values = (result_value(summary, q1.job_name(direction), "p99_ms") for direction, _ in DIRECTIONS)
-    latencies = [f"{format_number(value)} ms" if value is not None else "—" for value in values]
-    highlight_pair("小块延迟", latencies, width, color)
-    if "DB_SYNC" in summary:
-        sync = result_value(summary, "DB_SYNC", "sync_p99_ms")
-        field("保存延迟", f"{format_number(sync)} ms" if sync is not None else "无有效样本", width, color)
-    if "write" in edges:
-        print_sustained_write(edges["write"], width, color)
-    print(styled("延迟为 P99：约 99% 的操作在所示时间内完成，越低越好。", MUTED, color))
-
-
 def print_report(summary, color, width):
     cell_width, group_size = table_layout(width)
     separator = styled("│", CYAN, color)
-    section("三", "FIO 读写测评", color)
     for start in range(0, len(WORKLOADS), group_size):
         group = WORKLOADS[start:start + group_size]
         scales = [max(result_value(summary, workload.job_name(direction), "mb_s") or 0 for direction, _ in DIRECTIONS)
@@ -991,8 +941,7 @@ def sustained_edges(plan, traces):
     return edges
 
 
-def print_block_speeds(summary, color):
-    section("附", "不同块大小的读写速度", color)
+def print_block_speeds(summary):
     print("  块大小：一次读写的数据量。")
     print("  顺序读写，最多并行 4 个请求。")
     print("  块大小  读 MB/s 写 MB/s")
@@ -1003,7 +952,6 @@ def print_block_speeds(summary, color):
 
 
 def print_sustained_speeds(edges, width, color):
-    section("附", "长时间读写会不会变慢", color)
     print("  对比开头和结尾的平均速度。")
     for direction, label in (("read", "读取"), ("write", "写入")):
         pair = edges.get(direction)
@@ -1024,9 +972,13 @@ def completion_time(value):
 
 
 def print_database_results(summary, width, color):
-    section("附", "数据库式读写与保存", color)
+    rows = (("DB_MIX_READ", "读取"), ("DB_MIX_WRITE", "写入"), ("DB_SYNC", "同步写入"))
+    scale = max(result_value(summary, key, "mb_s") or 0 for key, _ in rows)
+    room = width - FIELD_WIDTH
+    length = min(16, room // 3 + 1)
+    print("  条长按实际速度对比；保存还要看同步等待。")
     print("  混合访问：每次 4 KiB，约七成读、三成写。")
-    for key, label in (("DB_MIX_READ", "读取"), ("DB_MIX_WRITE", "写入"), ("DB_SYNC", "同步写入")):
+    for key, label in rows:
         if key == "DB_SYNC":
             print("\n  保存测试：每写 4 KiB 就要求系统同步一次。")
         speed = result_value(summary, key, "mb_s")
@@ -1034,20 +986,14 @@ def print_database_results(summary, width, color):
         if speed is None or iops is None:
             field(label, "无有效样本", width, color)
             continue
-        parts = [f"{format_number(speed, 1)} MB/s", f"{iops:,.0f} 次/秒"]
+        bar = meter(speed, scale, length, color, minimum=1)
+        rate = f"{format_number(speed, 1)} MB/s"
+        bar_and_rate = f"{bar}  {rate}"
+        parts = [bar_and_rate] if display_width(bar_and_rate) <= room else [bar, rate]
+        field_parts(label, [*parts, f"{iops:,.0f} 次/秒"], width, color)
         if key != "DB_SYNC":
-            parts.append(completion_time(result_value(summary, key, "p99_ms")))
-        field_parts(label, parts, width, color)
+            field_parts("", [completion_time(result_value(summary, key, "p99_ms"))], width, color)
     field_parts("同步等待", [completion_time(result_value(summary, "DB_SYNC", "sync_p99_ms"))], width, color)
-
-
-def print_extra_tables(plan, summary, edges, width, color):
-    if any(case.group == "sweep" for case in plan):
-        print_block_speeds(summary, color)
-    if edges:
-        print_sustained_speeds(edges, width, color)
-    if any(case.group == "db" for case in plan):
-        print_database_results(summary, width, color)
 
 
 def format_written(plan, written):
@@ -1112,8 +1058,7 @@ def compare_scores(before, after, labels):
     return result
 
 
-def print_comparison(changes, color):
-    section("附", changes["title"], color)
+def print_comparison(changes):
     if not changes["rows"]:
         print("没有共同可比的项目。")
     else:
@@ -1143,7 +1088,9 @@ def main():
             labels = list(items_for(recorded_plan(after[0])))
         except (KeyError, TypeError, ValueError):
             labels = [(key, key) for key in after[1]["summary"]]
-        print_comparison(compare_scores(before[1]["summary"], after[1]["summary"], labels), color)
+        changes = compare_scores(before[1]["summary"], after[1]["summary"], labels)
+        section("一", changes["title"], color)
+        print_comparison(changes)
         return
     target = system_test_directory()
     plan = build_plan(args)
@@ -1160,15 +1107,26 @@ def main():
     elapsed = time.monotonic() - started
     summary = summarize(samples)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
-    edges = sustained_edges(plan, traces)
-    if any(case.group == "core" for case in plan):
+    groups = {case.group for case in plan}
+    numbers = iter("三四五六七八")
+    if "core" in groups:
+        section(next(numbers), "FIO 读写测评", color)
         print_report(summary, color, width)
-        print_highlights(summary, edges, width, color)
-        if args.details or args.repeats > 1:
-            print_details(summary, args.repeats, color)
-    print_extra_tables(plan, summary, edges, width, color)
+    if "sweep" in groups:
+        section(next(numbers), "不同块大小的读写速度", color)
+        print_block_speeds(summary)
+    if "sustained" in groups:
+        section(next(numbers), "长时间读写会不会变慢", color)
+        print_sustained_speeds(sustained_edges(plan, traces), width, color)
+    if "db" in groups:
+        section(next(numbers), "数据库式读写与保存", color)
+        print_database_results(summary, width, color)
+    if "core" in groups and (args.details or args.repeats > 1):
+        section(next(numbers), "详细统计（P95 / P99 完成延迟，ms）", color)
+        print_details(summary, args.repeats)
     if changes:
-        print_comparison(changes, color)
+        section(next(numbers), changes["title"], color)
+        print_comparison(changes)
     rule(width, color)
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
