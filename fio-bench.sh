@@ -274,6 +274,15 @@ def field(label, value, width, color, accent=GREEN):
     print(styled(name, CYAN, color) + styled(text, accent, color and bool(accent)))
 
 
+def field_parts(label, parts, width, color):
+    text = " · ".join(parts)
+    if display_width(text) <= width - FIELD_WIDTH:
+        field(label, text, width, color)
+    else:
+        for index, part in enumerate(parts):
+            field(label if index == 0 else "", part, max(width, FIELD_WIDTH + display_width(part)), color)
+
+
 def meter(value, total, length, color):
     filled = min(length, max(0, round(length * value / total))) if total else 0
     remaining = length - filled
@@ -380,14 +389,99 @@ def cpu_topology():
     return f"{threads} 线程（核心数不可见）" if threads is not None else "不可见"
 
 
-def memory_capacity():
+def gpu_models():
+    lspci = shutil.which("lspci")
+    if lspci:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            probe = subprocess.run([lspci, "-Dnn"], capture_output=True, text=True, errors="replace", timeout=3)
+            if probe.returncode == 0:
+                models = re.findall(r"\[03[0-9a-f]{2}\]: *([^\n]+)", probe.stdout, flags=re.IGNORECASE)
+                if models:
+                    return [model.strip() for model in models]
+    models = []
+    vendors = {"8086": "Intel", "10de": "NVIDIA", "1002": "AMD"}
+    for device in sorted(Path("/sys/bus/pci/devices").glob("*")):
+        with suppress(OSError):
+            if not (device / "class").read_text(encoding="ascii").startswith("0x03"):
+                continue
+            vendor, product = ((device / name).read_text(encoding="ascii").strip()[2:] for name in ("vendor", "device"))
+            model = f"{vendors.get(vendor, 'PCI')} [{vendor}:{product}]"
+            with suppress(OSError):
+                revision = (device / "revision").read_text(encoding="ascii").strip()[2:]
+                if revision:
+                    model += f" (rev {revision})"
+            models.append(model)
+    return models
+
+
+def memory_stats():
+    sizes = {}
     with suppress(OSError):
         with Path("/proc/meminfo").open(encoding="ascii", errors="replace") as details:
             for line in details:
-                match = re.fullmatch(r"MemTotal:\s+(\d+)\s+kB", line.strip())
+                match = re.fullmatch(r"(MemTotal|MemAvailable):\s+(\d+)\s+kB", line.strip())
                 if match:
-                    return int(match.group(1)) * 1024
-    return None
+                    sizes[match.group(1)] = int(match.group(2)) * 1024
+    return sizes.get("MemTotal"), sizes.get("MemAvailable")
+
+
+def print_memory_status(width, color):
+    total, available = memory_stats()
+    if not total:
+        field("内存", "容量不可见", width, color)
+        return
+    parts = [f"总量 {format_size(total)}"]
+    if available is not None and available <= total:
+        used = total - available
+        parts.extend([f"已用 {format_size(used)} ({used / total:.0%})",
+                      f"可用 {format_size(available)} ({available / total:.0%})"])
+    else:
+        parts.append("用量不可见")
+    field_parts("内存", parts, width, color)
+
+
+def memory_virtualization():
+    balloon = any((Path("/sys/module") / driver).is_dir()
+                  for driver in ("virtio_balloon", "hv_balloon", "vmw_balloon", "xen_balloon"))
+    ksm = "KSM 不可见"
+    with suppress(OSError):
+        state = Path("/sys/kernel/mm/ksm/run").read_text(encoding="ascii").strip()
+        ksm = {"1": "KSM 扫描中", "0": "KSM 未扫描", "2": "KSM 未扫描"}.get(state, ksm)
+    return ["气球驱动可见" if balloon else "未见气球驱动", ksm]
+
+
+def sysbench_memory(tool, operation):
+    command = [tool, "memory", "--threads=1", "--time=2", "--memory-block-size=1M", "--memory-total-size=1G",
+               "--memory-access-mode=seq", f"--memory-oper={operation}", "run"]
+    try:
+        probe = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=4,
+                               env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rate = re.search(r"\(([0-9]+(?:\.[0-9]+)?)\s+MiB/sec\)", probe.stdout)
+    if probe.returncode or not rate:
+        return None
+    bandwidth = float(rate.group(1))
+    if not math.isfinite(bandwidth) or bandwidth <= 0:
+        return None
+    latency = re.search(r"^[ \t]*avg:[ \t]+([0-9]+(?:\.[0-9]+)?)[ \t]*$", probe.stdout, flags=re.MULTILINE)
+    average = float(latency.group(1)) if latency else None
+    return bandwidth, average if average is not None and math.isfinite(average) else None
+
+
+def print_memory_benchmark(width, color):
+    tool = shutil.which("sysbench")
+    if not tool:
+        field_parts("Sysbench", ["未安装，跳过内存测速"], width, color)
+        return
+    results = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
+    if any(result is None for result in results):
+        field_parts("Sysbench", ["内存测速未取得有效结果"], width, color)
+        return
+    field_parts("Sysbench", [f"{label} {result[0]:,.1f} MiB/s" for label, result in zip(("读", "写"), results)], width, color)
+    if all(result[1] is not None for result in results):
+        times = [f"{format_number(result[1])} ms" if result[1] else "低于计时精度" for result in results]
+        field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
 
 
 def preflight(args, target, plan, color, width):
@@ -421,8 +515,12 @@ def preflight(args, target, plan, color, width):
     field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
     field("CPU 型号", cpu_model(system.machine), width, color)
     field("CPU 核心", cpu_topology(), width, color)
-    memory = memory_capacity()
-    field("内存容量", format_size(memory) if memory is not None else "不可见", width, color)
+    for index, gpu in enumerate(gpu_models() or ["未发现可见的 PCI 显卡"]):
+        field("显卡" if index == 0 else "", gpu, width, color)
+    print_memory_status(width, color)
+    field_parts("内存线索", memory_virtualization(), width, color)
+    if args.profile == "deep":
+        print_memory_benchmark(width, color)
     field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
     field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
     if any(case.sync for case in plan):
@@ -729,44 +827,41 @@ def highlight_pair(label, values, width, color):
         field("", f"写 {right}", width, color)
 
 
-def io_score(summary):
-    ratios = []
-    for workload in WORKLOADS:
-        for direction, _ in DIRECTIONS:
-            speed = result_value(summary, workload.job_name(direction), "mb_s")
-            if speed is None:
-                return None
-            ratios.append(speed / workload.thresholds[1])
-    if 0 in ratios:
-        return 0
-    return round(100 * math.exp(statistics.mean(math.log(ratio) for ratio in ratios)))
+def print_sustained_write(edges, width, color):
+    if edges is None:
+        field("持续写入", "样本不足", width, color)
+        return
+    first, last = edges
+    change = f"{100 * (last / first - 1):+.0f}%" if first else ""
+    values = f"{format_number(first)} → {format_number(last)} MB/s"
+    if change:
+        values += f"（{change}）"
+    if display_width(values) <= width - FIELD_WIDTH:
+        field("持续写入", values, width, color)
+        return
+    speed_width = width - FIELD_WIDTH - 3
+    field("持续写入", f"首 {format_speed(first, speed_width)}", width, color)
+    field("", f"尾 {format_speed(last, speed_width)}", width, color)
+    if change:
+        field("", f"变化 {change}", width, color)
 
 
-def print_highlights(summary, width, color):
+def print_highlights(summary, plots, width, color):
     section("四", "性能一览", color)
-    score = io_score(summary)
-    if score is not None:
-        field("磁盘评分", f"{score} 分（参考 100）", width, color)
-    for random_io, metric, title in ((False, "mb_s", "最佳顺序"), (True, "iops", "最佳随机")):
-        values = []
-        for direction, _ in DIRECTIONS:
-            choices = [workload for workload in WORKLOADS
-                       if workload.random == random_io and workload.job_name(direction) in summary]
-            if not choices:
-                values.append("—")
-                continue
-            best = max(choices, key=lambda workload: summary[workload.job_name(direction)][metric]["median"])
-            value = summary[best.job_name(direction)][metric]["median"]
-            result = f"{format_iops(value)} IOPS" if random_io else format_speed(value, 10)
-            values.append(f"{result} Q{best.depth}")
-        highlight_pair(title, values, width, color)
     q1 = WORKLOADS[0]
-    latencies = [f"{summary[q1.job_name(direction)]['p99_ms']['median']:.3g} ms"
-                 if q1.job_name(direction) in summary else "—" for direction, _ in DIRECTIONS]
-    highlight_pair("4K Q1 P99", latencies, width, color)
+    values = (result_value(summary, q1.job_name(direction), "p99_ms") for direction, _ in DIRECTIONS)
+    latencies = [f"{format_number(value)} ms" if value is not None else "—" for value in values]
+    highlight_pair("小块延迟", latencies, width, color)
+    if "DB_SYNC" in summary:
+        sync = result_value(summary, "DB_SYNC", "sync_p99_ms")
+        field("保存延迟", f"{format_number(sync)} ms" if sync is not None else "无有效样本", width, color)
+    write_plot = next((plot for plot in plots if plot["direction"] == "write"), None)
+    if write_plot is not None:
+        print_sustained_write(write_plot["edges"], width, color)
+    print(styled("延迟为 P99：约 99% 的操作在所示时间内完成，越低越好。", MUTED, color))
 
 
-def print_report(summary, args, color, width):
+def print_report(summary, color, width):
     cell_width, group_size = table_layout(width)
     separator = styled("│", CYAN, color)
     section("三", "FIO 读写测评", color)
@@ -786,9 +881,6 @@ def print_report(summary, args, color, width):
                           for label, (background, _) in zip(("低", "中", "高"), COLORS))
         field("配色图例", legend, width, color, "")
         print(styled("条长比较同列读写，配色按各项目阈值。", MUTED, color))
-    print_highlights(summary, width, color)
-    if args.details or args.repeats > 1:
-        print_details(summary, args.repeats, color)
 
 
 def result_value(summary, key, metric):
@@ -828,17 +920,19 @@ def make_plots(plan, samples, traces):
                 buckets.setdefault(second, []).append(rate)
         points = [[second, round(statistics.median(rates), 2)] for second, rates in sorted(buckets.items())]
         window = min(10, len(points) // 2)
+        edges = None
         if window < 2:
             note = "有效秒采样不足，不能判断是否降速。"
         else:
             early = statistics.mean(rate for _, rate in points[:window])
             late = statistics.mean(rate for _, rate in points[-window:])
+            edges = (early, late)
             note = f"首/尾 {window} 个有效样本均值：{format_number(early)} / {format_number(late)} MB/s"
         if any("io_bytes" in run for run in samples.get(case.name, [])):
             total = sum(run.get("io_bytes", 0) for run in samples[case.name])
             note += f" · 统计期逻辑 I/O {format_size(total)}"
         plots.append({"title": "持续读取 · MB/s" if direction == "read" else "持续写入 · MB/s",
-                      "note": note, "points": thin(points, 60)})
+                      "direction": direction, "edges": edges, "note": note, "points": thin(points, 60)})
     return plots
 
 
@@ -991,7 +1085,10 @@ def main():
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
     plots = make_plots(plan, samples, traces)
     if any(case.group == "core" for case in plan):
-        print_report(summary, args, color, width)
+        print_report(summary, color, width)
+        print_highlights(summary, plots, width, color)
+        if args.details or args.repeats > 1:
+            print_details(summary, args.repeats, color)
     print_extra_tables(plan, summary, plots, width, color)
     if changes:
         print_comparison(changes, color)
