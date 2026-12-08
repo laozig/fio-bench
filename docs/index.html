@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>FIO · 磁盘性能报告</title>
+<style>
+:root{color-scheme:dark;--bg:#0b111b;--panel:#121c2c;--line:#26374b;--ink:#e8f3ff;--muted:#9fb0c6;--read:#44d7e6;--write:#f7b96b}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#172d43,var(--bg) 48%);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:clamp(16px,4vw,45px)}header{margin-bottom:22px}h1{font-size:clamp(28px,6vw,45px);line-height:1.2;margin:.25em 0}h2{font-size:19px;margin:0 0 12px}
+.kicker{color:var(--read);font-weight:700;letter-spacing:.16em}.muted,footer{color:var(--muted)}footer{font-size:13px;padding-top:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:18px}.tile,section{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px 17px}.tile strong{display:block;font-size:24px;color:var(--read);overflow-wrap:anywhere}
+section{margin-bottom:14px;overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}th{color:var(--read);font-size:13px}tr:last-child td{border:0}
+.bar-row{display:grid;grid-template-columns:62px minmax(65px,1fr) minmax(65px,1fr);gap:8px;align-items:center;margin:8px 0}.track{position:relative;isolation:isolate;border-radius:5px;background:var(--bg);padding:4px 6px;overflow:hidden;font-size:12px;font-variant-numeric:tabular-nums}.fill{position:absolute;inset:0 auto 0 0;width:0;background:#176475;z-index:-1}.write .fill{background:#815526}
+svg{width:100%;height:auto;display:block;overflow:visible}.stroke-read{stroke:var(--read)}.stroke-write{stroke:var(--write)}.axis{fill:var(--muted);font:12px system-ui,sans-serif}.gridline{stroke:var(--line);stroke-width:1}
+</style>
+<main>
+<header><div class="kicker">FIO / STORAGE BENCHMARK</div><h1>磁盘性能报告</h1><div id="intro" class="muted">正在读取结果…</div></header>
+<div id="stats" class="grid"></div><div id="results"></div>
+<footer>网页仅解析链接中的成绩，不上传测试结果。分享链接即分享其中的数据。</footer>
+</main>
+<script type="text/plain" id="embedded"></script>
+<script>
+const intro = document.getElementById('intro'), stats = document.getElementById('stats'), results = document.getElementById('results');
+const el = (tag, value, cls) => {
+  const node = document.createElement(tag);
+  if (value !== undefined) node.textContent = String(value);
+  if (cls) node.className = cls;
+  return node;
+};
+const svgEl = (tag, properties, value) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, item] of Object.entries(properties)) node.setAttribute(key, String(item));
+  if (value !== undefined) node.textContent = String(value);
+  return node;
+};
+const box = title => {
+  const section = el('section'); section.append(el('h2', title)); results.append(section); return section;
+};
+const number = value => Number.isFinite(value) && value >= 0 ? value : 0;
+const fmt = value => new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2}).format(number(value));
+function table(spec) {
+  const area = box(spec.title), grid = el('table'), head = el('thead'), labels = el('tr');
+  for (const label of spec.headers.slice(0, 9)) labels.append(el('th', label));
+  head.append(labels); grid.append(head);
+  const body = el('tbody');
+  for (const row of spec.rows.slice(0, 100)) {
+    const line = el('tr'); for (const value of row.slice(0, 9)) line.append(el('td', value ?? '—')); body.append(line);
+  }
+  grid.append(body); area.append(grid);
+}
+function bars(rows) {
+  if (!rows.length) return;
+  const area = box('块大小扫描 · MB/s');
+  area.append(el('div', '读（青） / 写（橙） · 全图使用相同比例', 'muted'));
+  const max = Math.max(1, ...rows.flatMap(row => row.slice(1).map(number)));
+  for (const [name, read, write] of rows) {
+    const row = el('div', undefined, 'bar-row'); row.append(el('span', name));
+    for (const [value, kind] of [[read, 'read'], [write, 'write']]) {
+      const bar = el('div', undefined, `track ${kind}`), fill = el('span', undefined, 'fill');
+      fill.style.width = `${number(value) / max * 100}%`;
+      bar.append(fill, el('span', value == null ? '—' : fmt(value))); row.append(bar);
+    }
+    area.append(row);
+  }
+}
+function trace(plot) {
+  const area = box(plot.title); area.append(el('div', plot.note, 'muted'));
+  const data = plot.points.slice(0, 100).filter(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite));
+  if (!data.length) return;
+  const end = Math.max(1, ...data.map(point => number(point[0]))), peak = Math.max(1, ...data.map(point => number(point[1])));
+  const chart = svgEl('svg', {viewBox:'0 0 560 146',role:'img','aria-label':'吞吐量随时间变化'});
+  for (const fraction of [0, .5, 1]) {
+    const height = 118 - 95 * fraction;
+    chart.append(svgEl('line', {x1:64,x2:546,y1:height,y2:height,class:'gridline'}));
+    chart.append(svgEl('text', {x:59,y:height+4,'text-anchor':'end',class:'axis'}, fmt(peak * fraction)));
+  }
+  chart.append(svgEl('text', {x:64,y:138,class:'axis'}, '0 s'));
+  chart.append(svgEl('text', {x:546,y:138,'text-anchor':'end',class:'axis'}, `${fmt(end)} s`));
+  const coords = data.map(([sec, value]) => [64 + number(sec) / end * 482, 118 - number(value) / peak * 95]);
+  const kind = plot.direction === 'write' ? 'stroke-write' : 'stroke-read';
+  chart.append(svgEl('polyline', {points:coords.map(point => point.join(',')).join(' '),class:kind,fill:'none','stroke-width':2.5,'stroke-linejoin':'round'}));
+  if (coords.length === 1) chart.append(svgEl('circle', {cx:coords[0][0],cy:coords[0][1],r:3,class:kind,fill:'currentColor'}));
+  area.append(chart);
+}
+async function unpack(token) {
+  if (!/^[gj]\.[A-Za-z0-9_-]{1,32768}$/.test(token)) throw Error('链接格式无效');
+  const encoded = token.slice(2).replace(/-/g,'+').replace(/_/g,'/');
+  const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0)), decoder = new TextDecoder();
+  if (token.startsWith('j.')) return JSON.parse(decoder.decode(bytes));
+  if (typeof DecompressionStream !== 'function') throw Error('请用新版浏览器或打开本地 report.html');
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  let used = 0, output = '';
+  for (;;) {
+    const {done, value} = await reader.read(); if (done) break;
+    used += value.byteLength;
+    if (used > 262144) { await reader.cancel(); throw Error('报告过大'); }
+    output += decoder.decode(value, {stream:true});
+  }
+  return JSON.parse(output + decoder.decode());
+}
+async function show() {
+  const token = document.getElementById('embedded').textContent.trim() || location.hash.slice(1);
+  if (!token) { intro.textContent = '请打开测速脚本输出的完整报告链接（须包含 # 后的内容）。'; return; }
+  const data = await unpack(token);
+  if (!data || data.v !== 1 || !Array.isArray(data.tables)) throw Error('不支持的报告格式');
+  intro.textContent = `${data.created} · ${data.profile}${data.readOnly ? ' · 只读' : ''}${data.capped ? ' · 限写' : ''}`;
+  for (const [label, value] of [['测试项', data.jobs], ['实测用时', `${fmt(data.elapsed)} 秒`], ['逻辑写入（含预写）', data.written]]) {
+    const tile = el('div', undefined, 'tile'); tile.append(el('div', label, 'muted'),el('strong', value)); stats.append(tile);
+  }
+  if (Array.isArray(data.bars)) bars(data.bars.slice(0, 16));
+  if (Array.isArray(data.traces)) for (const plot of data.traces.slice(0, 8)) trace(plot);
+  for (const spec of data.tables.slice(0, 12)) table(spec);
+}
+show().catch(error => { intro.textContent = `无法打开报告：${error.message}`; });
+</script>
+</html>
