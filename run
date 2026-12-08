@@ -1,28 +1,75 @@
 #!/usr/bin/env bash
 {
+    choose_profile() {
+        local terminal=$1 rows columns key arrow index selected=0
+        local active_start='' active_end=''
+        local -a keys=(1 2 0) entries=(
+            '1) 快测：8 项 · 1 GiB 临时文件 · 约 80 秒'
+            '2) 深测：22 项 · 4 GiB 临时文件 · 约 4 分 44 秒'
+            '0) 退出'
+        )
+        IFS=' ' read -r rows columns <<< "$(stty size <&"$terminal" 2>/dev/null || true)"
+        [[ $rows =~ ^[0-9]+$ ]] || rows=0
+        [[ $columns =~ ^[0-9]+$ ]] || columns=0
+        printf '%s\n' '请选择测速档位（只测系统根文件系统 /）：' >&"$terminal"
+        if [[ ${TERM:-} == dumb ]] || (( (rows > 0 && rows < 4) || (columns > 0 && columns < 20) )); then
+            printf '  %s\n' "${entries[@]}" >&"$terminal"
+            while :; do
+                printf '请输入 1、2 或 0：' >&"$terminal"
+                IFS= read -r -u "$terminal" choice || return 1
+                case "$choice" in
+                    1|2|0) return 0 ;;
+                    *) printf '%s\n' '无效选项，请重新选择。' >&"$terminal" ;;
+                esac
+            done
+        fi
+        if (( columns < 68 )); then
+            entries=('1) 快测：8 项' '2) 深测：22 项' '0) 退出')
+        fi
+        if [[ -z ${NO_COLOR:-} ]]; then
+            active_start=$'\033[7m'
+            active_end=$'\033[0m'
+        fi
+        printf '%s\n' '↑/↓ 或数字键选择，回车确认。' >&"$terminal"
+        while :; do
+            for index in "${!entries[@]}"; do
+                if (( index == selected )); then
+                    printf '\r\033[2K%s> %s%s\n' "$active_start" "${entries[index]}" "$active_end" >&"$terminal"
+                else
+                    printf '\r\033[2K  %s\n' "${entries[index]}" >&"$terminal"
+                fi
+            done
+            IFS= read -rsn1 -u "$terminal" key || return 1
+            case "$key" in
+                $'\033')
+                    IFS= read -rsn2 -t 0.4 -u "$terminal" arrow || arrow=''
+                    case "$arrow" in
+                        '[A'|'OA') selected=$(( (selected + ${#entries[@]} - 1) % ${#entries[@]} )) ;;
+                        '[B'|'OB') selected=$(( (selected + 1) % ${#entries[@]} )) ;;
+                    esac
+                    ;;
+                1) selected=0 ;;
+                2) selected=1 ;;
+                0) selected=2 ;;
+                ''|$'\r') choice=${keys[selected]}; return 0 ;;
+                $'\004') return 1 ;;
+            esac
+            printf '\033[%dA' "${#entries[@]}" >&"$terminal"
+        done
+    }
+
     if [[ $# -eq 0 ]]; then
         if ! { exec {terminal}<>/dev/tty; } 2>/dev/null; then
             printf '%s\n' '无法读取交互终端；自动化运行请显式指定 --profile。' >&2
             exit 1
         fi
-        printf '%s\n' '请选择测速档位（只测系统根文件系统 /）：' \
-            '  1) 快测：8 项 · 1 GiB 临时文件 · 约 80 秒' \
-            '  2) 深测：22 项 · 4 GiB 临时文件 · 约 4 分 44 秒' \
-            '  0) 退出' >&"$terminal"
-        while :; do
-            printf '请输入 1、2 或 0：' >&"$terminal"
-            if ! IFS= read -r -u "$terminal" choice; then
-                printf '\n' >&"$terminal"
-                exit 0
-            fi
-            case "$choice" in
-                1) set -- --profile quick; break ;;
-                2) set -- --profile deep; break ;;
-                0) exit 0 ;;
-                *) printf '%s\n' '无效选项，请重新选择。' >&"$terminal" ;;
-            esac
-        done
+        choose_profile "$terminal" || exit 0
         exec {terminal}>&-
+        case "$choice" in
+            1) set -- --profile quick ;;
+            2) set -- --profile deep ;;
+            0) exit 0 ;;
+        esac
     fi
     payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/901e32e42f5887f4490a8f6e0d3ed92fa61e67b5/fio-bench.sh') || exit "$?"
     exec bash -c "$payload" fio "$@"
