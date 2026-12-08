@@ -584,8 +584,8 @@ def cpu_instruction_set(flags):
     return [f"{label} {'✔' if present else '✘'}" for label, present in features]
 
 
-def sysbench_cpu(tool):
-    output = optional_output([tool, "cpu", "--threads=1", "--time=3", "--cpu-max-prime=10000", "run"], timeout=6)
+def sysbench_cpu(tool, threads):
+    output = optional_output([tool, "cpu", f"--threads={threads}", "--time=3", "--cpu-max-prime=10000", "run"], timeout=6)
     rate = re.search(r"^\s*events per second:\s*([0-9]+(?:\.[0-9]+)?)\s*$", output or "", flags=re.MULTILINE)
     if rate:
         events = float(rate[1])
@@ -622,7 +622,7 @@ def cpu_information(architecture):
     instructions = cpu_instruction_set(flags) if x86 and flags else []
     details = [(label, parts) for label, parts in (("CPU 状态", status), ("CPU 缓存", caches), ("指令集", instructions))
                if parts]
-    return model, topology, details
+    return model, topology, details, len(available)
 
 
 def pci_devices():
@@ -711,31 +711,37 @@ def sysbench_memory(tool, operation):
     return None
 
 
-def describe_sysbench(details, width, color):
+def describe_sysbench(available_threads, details, width, color):
     tool = shutil.which("sysbench")
     if not tool:
         if details:
             field_parts("Sysbench", ["未安装，跳过 CPU 和内存测速"], width, color)
         return []
-    cpu_rate = sysbench_cpu(tool)
-    parts = []
-    if cpu_rate is not None:
-        result = f"单线程 {cpu_rate:,.2f} 次/秒"
-        parts.append(f"CPU {result}")
+    overview = []
+    cpu_parts = []
+    thread_counts = (1, available_threads) if available_threads > 1 else (1,)
+    for threads in thread_counts:
+        rate = sysbench_cpu(tool, threads)
+        if rate is not None:
+            label = "单线程" if threads == 1 else f"{threads} 线程合计"
+            cpu_parts.append(f"{label} {rate:,.2f} 次/秒")
+    if cpu_parts:
+        cpu_parts[0] = f"Sysbench {cpu_parts[0]}"
+        overview.append(("CPU 测速", cpu_parts))
         if details:
-            field_parts("CPU 测速", [f"Sysbench {result}"], width, color)
+            field_parts("CPU 测速", cpu_parts, width, color)
     results = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
     if all(result is not None for result in results):
         speeds = [f"{rate:,.1f}" for rate, _ in results]
-        parts.append(f"内存读/写 {' / '.join(speeds)} MiB/s")
+        overview.append(("内存测速", [f"Sysbench 读/写 {' / '.join(speeds)} MiB/s"]))
         if details:
-            field_parts("Sysbench", [f"{label} {speed} MiB/s" for label, speed in zip(("读", "写"), speeds)], width, color)
+            field_parts("内存测速", [f"Sysbench 读 {speeds[0]} MiB/s", f"写 {speeds[1]} MiB/s"], width, color)
             if all(latency is not None for _, latency in results):
                 times = [f"{format_number(latency)} ms" if latency else "低于计时精度" for _, latency in results]
                 field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
     elif details:
-        field_parts("Sysbench", ["内存测速未取得有效结果"], width, color)
-    return parts
+        field_parts("内存测速", ["Sysbench 未取得有效结果"], width, color)
+    return overview
 
 
 def describe_environment(deep, details, width, color):
@@ -752,7 +758,7 @@ def describe_environment(deep, details, width, color):
     dmi = Path("/sys/class/dmi/id")
     bios_vendor, bios_version = (device_label(read_text(dmi / name)) for name in ("bios_vendor", "bios_version"))
     bios = [part for part in (bios_vendor, f"版本 {bios_version}" if bios_version else "") if part]
-    model, topology, cpu_details = cpu_information(system.machine)
+    model, topology, cpu_details, cpu_threads = cpu_information(system.machine)
     memory = memory_status()
     memory_hints = memory_virtualization()
     if details:
@@ -797,9 +803,7 @@ def describe_environment(deep, details, width, color):
     if models["显卡"]:
         overview.append(("显卡", models["显卡"][:1]))
     overview.extend((("内存", memory), ("内存线索", memory_hints)))
-    sysbench = describe_sysbench(details, width, color)
-    if sysbench:
-        overview.append(("Sysbench", sysbench))
+    overview.extend(describe_sysbench(cpu_threads, details, width, color))
     return overview
 
 
