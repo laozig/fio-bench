@@ -898,11 +898,16 @@ def print_report(summary, color, width):
             cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
                      for workload, scale in zip(group, scales))
             print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
+        if color:
+            levels = (pad(f"中≥{medium:,} 高≥{high:,}", cell_width)
+                      for medium, high in (workload.thresholds for workload in group))
+            print(styled(pad("配色门槛", TABLE_LABEL_WIDTH), CYAN, color) + separator.join(levels))
     if color:
         legend = " ".join(swatch(f" {label} ", background, color)
                           for label, (background, _) in zip(("低", "中", "高"), COLORS))
         field("配色图例", legend, width, color, "")
-        print(styled("条长比较同列读写，配色按各项目阈值。", MUTED, color))
+        print(styled("门槛：MB/s，不是合格线。", MUTED, color))
+        print(styled("低于中档为低；条长比同列。", MUTED, color))
 
 
 def result_value(summary, key, metric):
@@ -941,30 +946,67 @@ def sustained_edges(plan, traces):
     return edges
 
 
-def print_block_speeds(summary):
-    print("  块大小：一次读写的数据量。")
-    print("  顺序读写，最多并行 4 个请求。")
-    print("  块大小  读 MB/s 写 MB/s")
+def print_speed_pairs(headings, rows, width, color):
+    values = [speed for _, pair, _ in rows for speed in pair]
+    scale = max(speed or 0 for speed in values)
+    number_width = max(len(format_number(speed, 1)) for speed in values)
+    label_width = max(display_width(headings[0]), max(display_width(label) for label, _, _ in rows))
+    note_width = max(display_width(note) for _, _, note in rows)
+    border_width = 0 if color else 2
+    cell_room = (width - 6 - label_width - (2 + note_width if note_width else 0)) // 2
+    length = min(16, cell_room - number_width - border_width - 2)
+
+    def cell(speed, length):
+        bar = (meter(speed, scale, length, color, minimum=1) if speed is not None
+               else " " * (length + border_width))
+        return f"{bar}  {format_number(speed, 1):>{number_width}}"
+
+    if length >= 4:
+        cell_width = length + border_width + 2 + number_width
+        headers = [pad(headings[0], label_width), *(pad(label, cell_width) for label in headings[1:])]
+        if note_width:
+            headers.append("变化")
+        print(styled("  " + "  ".join(headers).rstrip(), BOLD + CYAN, color))
+        for label, pair, note in rows:
+            parts = [pad(label, label_width), *(cell(speed, length) for speed in pair), note]
+            print("  " + "  ".join(parts).rstrip())
+        return
+
+    part_width = max(display_width(label) for label in headings[1:])
+    length = min(16, max(1, width - 7 - part_width - number_width - border_width))
+    for label, pair, note in rows:
+        title = f"{label} · {note}" if note else label
+        print(styled(f"  {title}", BOLD + CYAN, color))
+        if any(speed is not None for speed in pair) or not note:
+            for part, speed in zip(headings[1:], pair):
+                print(f"    {pad(part, part_width)} {cell(speed, length)}")
+
+
+def print_block_speeds(summary, width, color):
+    print("  顺序读写 · 并发 4 · MB/s")
+    rows = []
     for block in SWEEP_BLOCKS:
-        read, write = (format_number(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s"), 1)
-                       for direction, _ in DIRECTIONS)
-        print(f"  {format_size(block):>7} {read:>7} {write:>7}")
+        pair = tuple(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
+                     for direction, _ in DIRECTIONS)
+        rows.append((format_size(block), pair, ""))
+    print_speed_pairs(("每次大小", "读取", "写入"), rows, width, color)
 
 
 def print_sustained_speeds(edges, width, color):
-    print("  对比开头和结尾的平均速度。")
+    print("  首尾平均速度（MB/s）")
+    rows = []
     for direction, label in (("read", "读取"), ("write", "写入")):
         pair = edges.get(direction)
         if pair is None:
-            field_parts(label, ["样本不足，无法比较"], width, color)
+            rows.append((label, (None, None), "样本不足"))
             continue
         first, last = pair
-        parts = [f"开头 {format_number(first, 1)} MB/s", f"结尾 {format_number(last, 1)} MB/s"]
+        trend = ""
         if first:
             change = round(100 * (last / first - 1), 1)
-            trend = f"{'上升' if change > 0 else '下降'} {abs(change):.1f}%"
-            parts.append(trend if change else "首尾基本相同")
-        field_parts(label, parts, width, color)
+            trend = f"{'上升' if change > 0 else '下降'} {abs(change):.1f}%" if change else "首尾基本相同"
+        rows.append((label, pair, trend))
+    print_speed_pairs(("操作", "开头", "结尾"), rows, width, color)
 
 
 def completion_time(value):
@@ -1114,7 +1156,7 @@ def main():
         print_report(summary, color, width)
     if "sweep" in groups:
         section(next(numbers), "不同块大小的读写速度", color)
-        print_block_speeds(summary)
+        print_block_speeds(summary, width, color)
     if "sustained" in groups:
         section(next(numbers), "长时间读写会不会变慢", color)
         print_sustained_speeds(sustained_edges(plan, traces), width, color)
