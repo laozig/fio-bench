@@ -315,8 +315,8 @@ def report_header(width, color):
     rule(width, color)
 
 
-def section(number, title, color):
-    print(f"\n{styled(f'{number}、{title}', BOLD + CYAN, color)}")
+def section(number, title, color, *, spaced=True):
+    print(("\n" if spaced else "") + styled(f"{number}、{title}", BOLD + CYAN, color))
 
 
 def field(label, value, width, color, accent=GREEN):
@@ -326,12 +326,16 @@ def field(label, value, width, color, accent=GREEN):
 
 
 def field_parts(label, parts, width, color):
-    text = " · ".join(parts)
-    if display_width(text) <= width - FIELD_WIDTH:
-        field(label, text, width, color)
-    else:
-        for index, part in enumerate(parts):
-            field(label if index == 0 else "", part, max(width, FIELD_WIDTH + display_width(part)), color)
+    line = ""
+    for part in parts:
+        joined = f"{line} · {part}" if line else part
+        if line and display_width(joined) > width - FIELD_WIDTH:
+            field(label, line, max(width, FIELD_WIDTH + display_width(line)), color)
+            label, line = "", part
+        else:
+            line = joined
+    if line:
+        field(label, line, max(width, FIELD_WIDTH + display_width(line)), color)
 
 
 def meter(value, total, length, color, minimum=0):
@@ -598,8 +602,10 @@ def print_cpu_info(architecture, sysbench, width, color):
     processor = directory / f"cpu{number}"
     fields = cpu_fields(number)
     model = next((fields[key] for key in ("model name", "Processor", "Hardware", "cpu") if key in fields), "型号不可见")
-    field("CPU 型号", device_label(model), width, color)
-    field("CPU 核心", cpu_topology(available, directory), width, color)
+    model = device_label(model)
+    topology = cpu_topology(available, directory)
+    field("CPU 型号", model, width, color)
+    field("CPU 核心", topology, width, color)
     x86 = re.fullmatch(r"x86_64|i[3-6]86", architecture) is not None
     flags = set(fields.get("flags", "").split())
     status = []
@@ -620,10 +626,10 @@ def print_cpu_info(architecture, sysbench, width, color):
         field_parts("CPU 缓存", caches, width, color)
     if x86 and flags:
         field_parts("指令集", cpu_instruction_set(flags), width, color)
-    if sysbench:
-        rate = sysbench_cpu(sysbench)
-        if rate is not None:
-            field_parts("CPU 测速", [f"Sysbench 单线程 {rate:,.2f} 次/秒"], width, color)
+    rate = sysbench_cpu(sysbench) if sysbench else None
+    if rate is not None:
+        field_parts("CPU 测速", [f"Sysbench 单线程 {rate:,.2f} 次/秒"], width, color)
+    return model, topology, rate
 
 
 def pci_devices():
@@ -676,16 +682,17 @@ def memory_stats():
 def print_memory_status(width, color):
     total, available = memory_stats()
     if not total:
-        field("内存", "容量不可见", width, color)
-        return
-    parts = [f"总量 {format_size(total)}"]
-    if available is not None and available <= total:
-        used = total - available
-        parts.extend([f"已用 {format_size(used)} ({used / total:.0%})",
-                      f"可用 {format_size(available)} ({available / total:.0%})"])
+        parts = ["容量不可见"]
     else:
-        parts.append("用量不可见")
+        parts = [f"总量 {format_size(total)}"]
+        if available is not None and available <= total:
+            used = total - available
+            parts.extend([f"已用 {format_size(used)} ({used / total:.0%})",
+                          f"可用 {format_size(available)} ({available / total:.0%})"])
+        else:
+            parts.append("用量不可见")
     field_parts("内存", parts, width, color)
+    return parts
 
 
 def memory_virtualization():
@@ -716,15 +723,16 @@ def sysbench_memory(tool, operation):
 def print_memory_benchmark(tool, width, color):
     if not tool:
         field_parts("Sysbench", ["未安装，跳过 CPU 和内存测速"], width, color)
-        return
+        return ()
     results = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
     if any(result is None for result in results):
         field_parts("Sysbench", ["内存测速未取得有效结果"], width, color)
-        return
+        return ()
     field_parts("Sysbench", [f"{label} {result[0]:,.1f} MiB/s" for label, result in zip(("读", "写"), results)], width, color)
     if all(result[1] is not None for result in results):
         times = [f"{format_number(result[1])} ms" if result[1] else "低于计时精度" for result in results]
         field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
+    return tuple(result[0] for result in results)
 
 
 def print_environment(profile, width, color):
@@ -759,13 +767,23 @@ def print_environment(profile, width, color):
 
     print("\n" + styled("  CPU、显卡与内存", BOLD, color))
     tool = shutil.which("sysbench") if profile == "deep" else None
-    print_cpu_info(system.machine, tool, width, color)
+    model, topology, cpu_rate = print_cpu_info(system.machine, tool, width, color)
     for index, gpu in enumerate(models["显卡"] or ["未发现可见的 PCI 显卡"]):
         field("显卡" if index == 0 else "", gpu, width, color)
-    print_memory_status(width, color)
+    memory = print_memory_status(width, color)
     field_parts("内存线索", memory_virtualization(), width, color)
-    if profile == "deep":
-        print_memory_benchmark(tool, width, color)
+    if profile != "deep":
+        return []
+    memory_rates = print_memory_benchmark(tool, width, color)
+    overview = [("系统", [distribution or f"{system.sysname} {system.release}", system.machine]),
+                ("CPU", [model, topology]), ("内存", memory)]
+    sysbench = [f"CPU 单线程 {cpu_rate:,.2f} 次/秒"] if cpu_rate is not None else []
+    if memory_rates:
+        bandwidth = " / ".join(f"{rate:,.1f}" for rate in memory_rates)
+        sysbench.append(f"内存读/写 {bandwidth} MiB/s")
+    if sysbench:
+        overview.append(("Sysbench", sysbench))
+    return overview
 
 
 def preflight(args, target, plan, color, width):
@@ -790,8 +808,11 @@ def preflight(args, target, plan, color, width):
     free = disk.free
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     health = device_health(source)
-    report_header(width, color)
-    print_environment(args.profile, width, color)
+    if args.profile == "deep":
+        print("\n" + styled("深测前 · 硬件明细", BOLD + CYAN, color))
+    else:
+        report_header(width, color)
+    overview = print_environment(args.profile, width, color)
     section("二", "磁盘与空间", color)
     field("测试设备", f"{source} · {filesystem}", width, color)
     for label, value in health_rows(health, details=args.health):
@@ -816,8 +837,17 @@ def preflight(args, target, plan, color, width):
         field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
     if args.write_budget is not None:
         field("限写预算", format_size(args.write_budget), width, color)
+    if overview:
+        device = [f"{source} · {filesystem}"]
+        if health.get("interface"):
+            device.append(health["interface"])
+        device.append(f"可用 {format_size(free)} / {format_size(disk.total)}")
+        config = [mode, format_size(args.size), f"{args.repeats} 轮", version]
+        if args.write_budget is not None:
+            config.append(f"限写 {format_size(args.write_budget)}")
+        overview.extend((("磁盘", device), ("测试配置", config)))
     sys.stdout.flush()
-    return fio, version
+    return fio, version, overview
 
 
 def make_metadata(args, version, plan):
@@ -1086,7 +1116,7 @@ def case_options(case, randomness, trace_log):
 
 def benchmark(args, fio, target, plan, color, width):
     samples, traces = {}, {}
-    step_times = []
+    testing_time = 0.0
     bytes_written = 0
     total_steps = args.repeats * len(plan)
     with ExitStack() as cleanup:
@@ -1144,10 +1174,10 @@ def benchmark(args, fio, target, plan, color, width):
                         samples.setdefault(case.result_key(direction), []).append(metrics)
                 if trace_log is not None:
                     traces.setdefault(case.name, []).append(read_trace(trace_log, case.directions[0]))
-                step_times.append((" ".join(title.split()), time.monotonic() - step_started))
+                testing_time += time.monotonic() - step_started
                 if not color:
                     print("完成", flush=True)
-    return samples, traces, bytes_written, prepare_time, step_times
+    return samples, traces, bytes_written, prepare_time, testing_time
 
 
 def summarize(samples):
@@ -1300,7 +1330,6 @@ def print_speed_pairs(headings, rows, width, color):
 
 
 def print_block_speeds(summary, width, color):
-    print("  顺序读写 · 并发 4 · MB/s")
     rows = []
     for block in SWEEP_BLOCKS:
         pair = tuple(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
@@ -1310,7 +1339,6 @@ def print_block_speeds(summary, width, color):
 
 
 def print_sustained_speeds(edges, width, color):
-    print("  首尾平均速度（MB/s）")
     rows = []
     for direction, label in (("read", "读取"), ("write", "写入")):
         pair = edges.get(direction)
@@ -1331,27 +1359,25 @@ def format_latency(value):
 
 
 def print_database_results(summary, width, color):
-    rows = (("DB_MIX_READ", "读取"), ("DB_MIX_WRITE", "写入"), ("DB_SYNC", "同步写入"))
-    scale = max(result_value(summary, key, "mb_s") or 0 for key, _ in rows)
-    room = width - FIELD_WIDTH
-    length = min(16, room // 3 + 1)
-    print("  混合读写 · 4 KiB · 70/30")
-    for key, label in rows:
-        if key == "DB_SYNC":
-            print("\n  同步保存 · 4 KiB")
+    tests = (("DB_MIX_READ", "混合读取", "完成", "p99_ms"), ("DB_MIX_WRITE", "混合写入", "完成", "p99_ms"),
+             ("DB_SYNC", "同步保存", "同步", "sync_p99_ms"))
+    rows = []
+    for key, label, metric, latency_key in tests:
         speed = result_value(summary, key, "mb_s")
         iops = result_value(summary, key, "iops")
         if speed is None or iops is None:
-            field(label, "无有效样本", width, color)
+            rows.append((label, None, ["无有效样本"]))
             continue
-        bar = meter(speed, scale, length, color, minimum=1)
-        rate = f"{format_number(speed, 1)} MB/s"
-        bar_and_rate = f"{bar}  {rate}"
-        parts = [bar_and_rate] if display_width(bar_and_rate) <= room else [bar, rate]
-        field_parts(label, [*parts, f"{iops:,.0f} 次/秒"], width, color)
-        if key != "DB_SYNC":
-            field("完成 P99", format_latency(result_value(summary, key, "p99_ms")), width, color)
-    field("同步 P99", format_latency(result_value(summary, "DB_SYNC", "sync_p99_ms")), width, color)
+        latency = format_latency(result_value(summary, key, latency_key))
+        parts = [f"{format_number(speed, 1)} MB/s", f"{iops:,.0f} 次/秒", f"{metric} P99 {latency}"]
+        rows.append((label, speed, parts))
+    scale = max(speed or 0 for _, speed, _ in rows)
+    text_width = max(display_width(" · ".join(parts)) for _, _, parts in rows)
+    length = min(16, max(1, width - FIELD_WIDTH - text_width - (2 if color else 4)))
+    for label, speed, parts in rows:
+        if speed is not None:
+            parts[0] = f"{meter(speed, scale, length, color, minimum=1)}  {parts[0]}"
+        field_parts(label, parts, width, color)
 
 
 def format_written(plan, written):
@@ -1359,22 +1385,12 @@ def format_written(plan, written):
     return ("≥ " if warmup_writes else "") + format_size(written)
 
 
-def print_timings(elapsed, prepare, steps, width, color):
-    testing = sum(duration for _, duration in steps)
+def print_timings(elapsed, prepare, testing, width, color):
     parts = [f"预写 {prepare:.1f}s", f"测试 {testing:.1f}s"]
     other = max(0.0, elapsed - prepare - testing)
     if other >= 0.05:
         parts.append(f"其他 {other:.1f}s")
     field_parts("耗时拆分", parts, width, color)
-    print(f"\n{styled('各项耗时', BOLD + CYAN, color)}")
-    rows = [(f"{index:02d} {title}", f"{duration:.1f}s") for index, (title, duration) in enumerate(steps, 1)]
-    time_width = max(len(duration) for _, duration in rows)
-    label_width = min(max(display_width(label) for label, _ in rows), width - time_width - 4)
-    cell_width = label_width + 2 + time_width
-    columns = 2 if 2 * cell_width + 4 <= width else 1
-    cells = [f"{pad(label, label_width)}  {duration:>{time_width}}" for label, duration in rows]
-    for start in range(0, len(cells), columns):
-        print("  " + "  ".join(cells[start:start + columns]))
 
 
 def load_report(path):
@@ -1484,12 +1500,12 @@ def main():
         return
     plan = build_plan(args)
     baseline = load_report(args.baseline) if args.baseline else None
-    fio, version = preflight(args, target, plan, color, width)
+    fio, version, overview = preflight(args, target, plan, color, width)
     if baseline:
         require_matching_config(baseline[0], make_metadata(args, version, plan))
     started = time.monotonic()
     try:
-        samples, traces, written, prepare_time, step_times = benchmark(args, fio, target, plan, color, width)
+        samples, traces, written, prepare_time, testing_time = benchmark(args, fio, target, plan, color, width)
     finally:
         if color:
             print("\r\033[2K", end="", flush=True)
@@ -1497,18 +1513,23 @@ def main():
     summary = summarize(samples)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
     groups = {case.group for case in plan}
-    numbers = iter("三四五六七八")
+    numbers = iter("二三四五六七八" if overview else "三四五六七八")
+    if overview:
+        report_header(width, color)
+        section("一", "设备与配置", color)
+        for label, parts in overview:
+            field_parts(label, parts, width, color)
     if "core" in groups:
         section(next(numbers), "FIO 读写测评", color)
         print_report(summary, color, width)
     if "sweep" in groups:
-        section(next(numbers), "不同块大小的读写速度", color)
+        section(next(numbers), "不同块大小 · 顺序 Q4 · MB/s", color, spaced=not overview)
         print_block_speeds(summary, width, color)
     if "sustained" in groups:
-        section(next(numbers), "长时间读写会不会变慢", color)
+        section(next(numbers), "长时间读写 · 首尾平均 · MB/s", color, spaced=not overview)
         print_sustained_speeds(sustained_edges(plan, traces), width, color)
     if "db" in groups:
-        section(next(numbers), "数据库式读写与保存", color)
+        section(next(numbers), "数据库式读写与保存 · 4 KiB · 混合 70/30", color, spaced=not overview)
         print_database_results(summary, width, color)
     if "core" in groups and (args.details or args.repeats > 1):
         section(next(numbers), "详细统计（P95 / P99 完成延迟，ms）", color)
@@ -1519,7 +1540,7 @@ def main():
     rule(width, color)
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
-    print_timings(elapsed, prepare_time, step_times, width, color)
+    print_timings(elapsed, prepare_time, testing_time, width, color)
 
 
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
