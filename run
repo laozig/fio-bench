@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 {
-    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/2adf867e0804d6d45a018b484f60f4e403d183e8/fio-bench.sh') || exit "$?"
-    exec bash -c "$payload" fio --keep-json "$@"
+    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/261cc68a9a00b0ad286d7daf6117c81af8b04235/fio-bench.sh') || exit "$?"
+    exec bash -c "$payload" fio "$@"
 }
