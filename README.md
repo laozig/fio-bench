@@ -22,9 +22,11 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run)
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺少依赖时可运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，但系统根文件系统需要有可写目录和足够空间。终端分段与速率色条参考 [HardwareQuality](https://github.com/xykt/HardwareQuality)。
 
+可用于满足上述条件的 Linux 实体机和 VPS，例如 Debian、Ubuntu、Fedora、Rocky Linux、AlmaLinux 和 Arch Linux。WSL2 下测的是 Linux 根文件系统，不直接测 Windows 的 `C:`；原生 Windows、macOS 和 BSD 不支持。容器内只测可见的根文件系统，且需支持 Direct I/O；深测还要求 `/dev/shm` 为 `tmpfs`。
+
 ## 结果输出
 
-一键入口不保存下载的脚本。测速结果只在终端显示，不上传，不生成网页链接、离线报告或 JSON 归档。fio 的 JSON 通过管道读入内存；`sustained` 和 `deep` 的吞吐采样暂存在 `/dev/shm`（须为 `tmpfs`），读取后即清理。
+报告顶部默认显示北京时间（UTC+8），不受服务器时区影响。一键入口不保存下载的脚本。测速结果只在终端显示，不上传，不生成网页链接、离线报告或 JSON 归档。fio 的 JSON 通过管道读入内存；`sustained` 和 `deep` 的吞吐采样暂存在 `/dev/shm`（须为 `tmpfs`），读取后即清理。
 
 - **结束或中断**：测试数据占用根文件系统的空间，但写入前就没有目录项。正常结束、按 `Ctrl+C` 或收到退出信号时会关闭测试文件；即使用 `kill -9` 强制退出，剩余 fio 进程关闭文件后，系统也会自动释放空间。
 - **意外退出后的残留**：新版只可能留下内存中的采样目录，重启即消失；下次测速也会清理本用户已不再使用的新版采样目录。发现旧版本的 `.fio-bench.*/testfile` 时会显示路径；确认旧测速已退出后再删除该文件，避免误删还在用的文件。

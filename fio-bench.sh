@@ -22,7 +22,7 @@ import time
 import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -259,12 +259,15 @@ def rule(width, color):
 
 
 def report_header(width, color):
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    label = f"{stamp} 北京时间"
+    if display_width(label) > width:
+        label = f"{stamp} UTC+8"
     print()
     rule(width, color)
     print(styled(pad("FIO 磁盘性能报告", width, center=True).rstrip(), BOLD + CYAN, color))
     print(pad("github.com/laozig/fio-bench", width, center=True).rstrip())
-    print(styled(pad(stamp, width, center=True).rstrip(), MUTED, color))
+    print(styled(pad(label, width, center=True).rstrip(), MUTED, color))
     rule(width, color)
 
 
