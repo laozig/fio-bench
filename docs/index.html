@@ -106,7 +106,7 @@ async function show() {
   const data = await unpack(token);
   if (!data || data.v !== 1 || !Array.isArray(data.tables)) throw Error('不支持的报告格式');
   intro.textContent = `${data.created} · ${data.profile}${data.readOnly ? ' · 只读' : ''}${data.capped ? ' · 限写' : ''}`;
-  for (const [label, value] of [['测试项', data.jobs], ['实测用时', `${fmt(data.elapsed)} 秒`], ['逻辑写入（含预写）', data.written]]) {
+  for (const [label, value] of [['测试项', data.jobs], ['实测用时', data.elapsed == null ? '—' : `${fmt(data.elapsed)} 秒`], ['逻辑写入（含预写）', data.written]]) {
     const tile = el('div', undefined, 'tile'); tile.append(el('div', label, 'muted'),el('strong', value)); stats.append(tile);
   }
   if (Array.isArray(data.bars)) bars(data.bars.slice(0, 16));
