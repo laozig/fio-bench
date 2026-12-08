@@ -135,7 +135,7 @@ def parse_args():
     parser.add_argument("--repeats", type=int, default=1, metavar="N",
                         help="重复该档位的所有测试（默认 1；用 3 做复测）")
     parser.add_argument("--details", action="store_true", help="在主表之后显示 P95/P99 延迟详情")
-    parser.add_argument("--health", action="store_true", help="只读查询目标磁盘的设备型号和 SMART（可选依赖 smartctl）")
+    parser.add_argument("--health", action="store_true", help="额外显示 SMART 探测状态（可见指标默认显示）")
     parser.add_argument("--write-budget", type=parse_size, metavar="SIZE", help="逻辑写入总预算，含预写；限写项不预热")
     parser.add_argument("--baseline", type=Path, metavar="REPORT", help="与旧的归档目录或 summary.json 对比")
     parser.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
@@ -212,9 +212,9 @@ def format_size(size):
     return f"{size} B"
 
 
-def capture(command):
+def capture(command, timeout=None):
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, errors="replace", check=False)
+                            text=True, errors="replace", check=False, timeout=timeout)
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()
         raise BenchError(f"{Path(command[0]).name} 退出码 {result.returncode}：{detail}")
@@ -301,39 +301,65 @@ def show_progress(completed, total, title, width):
     print("\r\033[2K" + pad(status, width - 1).rstrip(), end="", flush=True)
 
 
-def device_health(source):
+def system_disk(source):
     device = source.split("[", 1)[0] if isinstance(source, str) else ""
     lsblk = shutil.which("lsblk")
-    result = {"status": "未找到可查询的单个磁盘"}
     if not lsblk or not device.startswith("/dev/"):
-        return result
+        return None
     try:
-        def identify(path):
-            columns = "NAME,TYPE,PKNAME,MODEL"
-            device_info, = json.loads(capture([lsblk, "-Jndp", "-o", columns, "--", path]))["blockdevices"]
-            return device_info
+        columns = "NAME,KNAME,TYPE,MODEL,TRAN"
+        devices = json.loads(capture([lsblk, "-Jslp", "-o", columns, "--", device], timeout=3))["blockdevices"]
+        disks = {info["name"]: info for info in devices
+                 if info["type"] == "disk" and info["name"].startswith("/dev/")}
+    except (BenchError, OSError, AttributeError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return next(iter(disks.values())) if len(disks) == 1 else None
 
-        info = identify(device)
-        if info.get("type") == "part" and info.get("pkname"):
-            parent = info["pkname"]
-            info = identify(parent if parent.startswith("/dev/") else f"/dev/{parent}")
-        device = info.get("name", "")
-        if info.get("type") != "disk" or not device.startswith("/dev/"):
-            return result
-    except (BenchError, OSError, KeyError, TypeError, ValueError):
+
+def disk_interface(info):
+    transport = str(info.get("tran") or "").strip().lower()
+    interfaces = {"nvme": "NVMe", "sata": "SATA", "ata": "ATA", "sas": "SAS", "usb": "USB",
+                  "virtio": "VirtIO", "scsi": "SCSI", "spi": "SCSI", "iscsi": "iSCSI", "fc": "FC"}
+    if transport in interfaces and transport not in ("scsi", "spi"):
+        return interfaces[transport]
+    drivers = {"virtio_blk": "VirtIO", "virtio_scsi": "VirtIO", "hv_storvsc": "Hyper-V SCSI", "nvme": "NVMe"}
+    kernel_name = Path(str(info.get("kname") or info["name"])).name
+    with suppress(OSError, RuntimeError):
+        path = (Path("/sys/class/block") / kernel_name / "device").resolve(strict=True)
+        for parent in (path, *path.parents):
+            if parent == Path("/sys"):
+                break
+            with suppress(OSError, RuntimeError):
+                driver = (parent / "driver").resolve(strict=True).name
+                if driver in drivers:
+                    return drivers[driver]
+    return interfaces.get(transport, "")
+
+
+def device_label(value):
+    return "".join(char for char in str(value or "") if char.isprintable()).strip()
+
+
+def device_health(source):
+    result = {"diagnostic": "未找到可查询的单个磁盘"}
+    info = system_disk(source)
+    if info is None:
         return result
-    result["model"] = "".join(char for char in str(info.get("model") or "") if char.isprintable()).strip()
+    result["model"] = device_label(info.get("model"))
+    result["interface"] = disk_interface(info)
     smartctl = shutil.which("smartctl")
     if not smartctl:
-        result["status"] = "SMART 未查询（未安装 smartctl）"
+        result["diagnostic"] = "未安装 smartctl"
         return result
-    result["status"] = "SMART 不可见或权限不足"
+    result["diagnostic"] = "未读到设备数据"
     try:
-        probe = subprocess.run([smartctl, "-ja", device], capture_output=True, text=True,
+        probe = subprocess.run([smartctl, "-ja", info["name"]], capture_output=True, text=True,
                                errors="replace", timeout=8, check=False)
         if probe.returncode < 0 or probe.returncode & 0x03:
             return result
         data = json.loads(probe.stdout)
+        if not result["model"]:
+            result["model"] = device_label(data.get("model_name"))
         nvme = data.get("nvme_smart_health_information_log") or {}
         temperature = nvme.get("temperature", (data.get("temperature") or {}).get("current"))
         wear = nvme.get("percentage_used")
@@ -344,26 +370,33 @@ def device_health(source):
         passed = (data.get("smart_status") or {}).get("passed")
         critical = nvme.get("critical_warning")
         if passed is False or probe.returncode & 0x38 or (type(critical) is int and critical > 0):
-            result["status"] = "设备报告 SMART 告警"
+            result["status"] = "告警"
         elif probe.returncode & 0xC0:
-            result["status"] = "设备有 SMART 错误或自检日志记录"
+            result["status"] = "有错误或自检记录"
         elif passed is True:
-            result["status"] = "设备报告 SMART 通过"
+            result["status"] = "通过"
         elif "temperature_c" in result or "wear_percent" in result:
-            result["status"] = "仅部分 SMART 指标可见"
-    except (OSError, TypeError, ValueError, AttributeError, subprocess.TimeoutExpired):
+            result["diagnostic"] = "部分指标可见"
+    except subprocess.TimeoutExpired:
+        result["diagnostic"] = "读取超时"
+    except (OSError, TypeError, ValueError, AttributeError):
         pass
     return result
 
 
-def health_rows(health):
-    rows = [["SMART", health["status"]]]
+def health_rows(health, details=False):
+    rows = []
     if health.get("model"):
-        rows.insert(0, ["设备型号", health["model"]])
+        rows.append(["设备型号", health["model"]])
+    if health.get("interface"):
+        rows.append(["磁盘接口", health["interface"]])
+    status = health.get("status") or (health.get("diagnostic") if details else None)
+    if status:
+        rows.append(["SMART", status])
     if "temperature_c" in health:
         rows.append(["温度", f"{health['temperature_c']} °C"])
     if "wear_percent" in health:
-        rows.append(["NVMe 已用寿命", f"{health['wear_percent']}%（设备估计）"])
+        rows.append(["已用寿命", f"{health['wear_percent']}% · NVMe"])
     return rows
 
 
@@ -526,7 +559,7 @@ def preflight(args, target, plan, color, width):
     if free < required:
         raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
-    health = device_health(source) if args.health else None
+    health = device_health(source)
     system = os.uname()
     report_header(width, color)
     section("一", "测试环境", color)
@@ -545,6 +578,8 @@ def preflight(args, target, plan, color, width):
         field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
     section("二", "磁盘与挂载", color)
     field("测试设备", f"{source} · {filesystem}", width, color)
+    for label, value in health_rows(health, details=args.health):
+        field(label, value, width, color)
     field("测试目录", str(target), width, color)
     field("挂载点", str(mountpoint), width, color)
     capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
@@ -556,9 +591,6 @@ def preflight(args, target, plan, color, width):
     percent = 100 * disk.used / disk.total if disk.total else 0
     usage = meter(disk.used, disk.total, min(16, max(4, width - FIELD_WIDTH - 10)), color)
     field("占用率", f"{usage}  {percent:.0f}%", width, color, "")
-    if health:
-        for label, value in health_rows(health):
-            field(label, value, width, color)
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     jobs = len(plan) * args.repeats

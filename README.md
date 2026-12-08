@@ -18,6 +18,8 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run)
 
 只测系统根文件系统 `/`，不受当前目录影响。脚本选择同一文件系统上可写的目录（通常是 `/var/tmp`），不会测试其他挂载盘，也不会把另挂的内存盘当成系统盘。深测使用 2 GiB 临时文件，含安全余量需约 2.2 GiB 可用空间。
 
+「磁盘与挂载」默认显示可从根挂载源唯一识别到的设备型号和接口（如 NVMe、SATA、VirtIO）。已安装 `smartctl` 且可读取时，同时显示 SMART 状态、温度和设备报告的 NVMe 已用寿命。不可见的项目不显示；虚拟机中显示的是系统可见的虚拟设备，不推断宿主机硬盘。查询不安装软件、不调用 `sudo`。
+
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺少依赖时可运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，但系统根文件系统需要有可写目录和足够空间。终端分段与速率色条参考 [HardwareQuality](https://github.com/xykt/HardwareQuality)。
 
 ## 结果输出
@@ -56,10 +58,10 @@ FIO 主表颜色按未四舍五入的实测吞吐（MB/s）划分，只是视觉
 自动化可传入参数跳过菜单，例如：
 
 ```bash
-bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile deep --health
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile deep
 ```
 
-`--health` 只查询目标设备，不安装软件、不调用 `sudo`。设备支持且有权限时显示 SMART、温度和 NVMe 已用寿命；虚拟机无法看到的指标不会猜测。`--size`、`--runtime`、`--ramp` 可覆盖配置。
+`--health` 额外显示 SMART 探测状态，例如未安装 `smartctl` 或读取超时；能读取的数据默认显示。`--size`、`--runtime`、`--ramp` 可覆盖配置。
 
 ## 限写和历史对比
 
