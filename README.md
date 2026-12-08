@@ -7,7 +7,7 @@
 在 Linux VPS 上进入要测速的目录，再粘贴这一行。它先下载固定版本，下载成功才执行，并把结果留在当前目录。
 
 ```bash
-(script=$(mktemp) && trap 'rm -f -- "$script"' EXIT && curl -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/9b72f5c921738fd235cde51b399f48c2b334365f/fio-bench.sh' -o "$script" && bash "$script" --dir "$PWD" --keep-json)
+curl -fsSL https://github.com/laozig/fio-bench/raw/a82be10/run|bash
 ```
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺依赖时可手动运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，只需要对目标目录有写权限。
