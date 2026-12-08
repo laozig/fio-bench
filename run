@@ -74,14 +74,51 @@
         payload=$(curl -q -fsSL "https://raw.githubusercontent.com/laozig/fio-bench/$revision/fio-bench.sh")
     }
 
-    revision='3e065d2c965374e0a4a59f771e4c25778f19c30e'
+    offer_sysbench_install() {
+        local terminal=$1 answer
+        local -a privilege=() refresh=() install=()
+        if command -v apt-get >/dev/null 2>&1; then
+            refresh=(apt-get update)
+            install=(apt-get install -y --no-install-recommends sysbench)
+        elif command -v dnf >/dev/null 2>&1; then
+            install=(dnf install -y sysbench)
+        else
+            printf '%s\n' '当前系统不支持一键安装 Sysbench，继续磁盘深测。' >&"$terminal"
+            return 0
+        fi
+        if (( EUID != 0 )); then
+            if ! command -v sudo >/dev/null 2>&1; then
+                printf '%s\n' '安装 Sysbench 需要 root 或 sudo，继续磁盘深测。' >&"$terminal"
+                return 0
+            fi
+            privilege=(sudo)
+        fi
+        printf '\n未安装 Sysbench（CPU 和内存测速）。用 %s 安装？[y/N] ' "${install[0]}" >&"$terminal"
+        IFS= read -r -u "$terminal" answer || return 0
+        case "$answer" in
+            [Yy]|[Yy][Ee][Ss]) ;;
+            *) return 0 ;;
+        esac
+        if ((${#refresh[@]})) && ! "${privilege[@]}" "${refresh[@]}" <&"$terminal" >&"$terminal" 2>&1; then
+            printf '%s\n' '软件包索引更新失败，跳过 Sysbench，继续磁盘深测。' >&"$terminal"
+        elif ! "${privilege[@]}" "${install[@]}" <&"$terminal" >&"$terminal" 2>&1 ||
+             ! command -v sysbench >/dev/null 2>&1; then
+            printf '%s\n' 'Sysbench 安装失败，继续磁盘深测。' >&"$terminal"
+        else
+            printf '%s\n' 'Sysbench 已安装，继续深测。' >&"$terminal"
+        fi
+    }
+
+    revision='497eb403faec3a47751baab9b66da6a11398ec1b'
     payload=''
+    startup='auto'
     if [[ $# -eq 0 ]]; then
         if ! { exec {terminal}<>/dev/tty; } 2>/dev/null; then
             printf '%s\n' '无法读取交互终端；自动化运行请显式指定 --profile。' >&2
             exit 1
         fi
         quick_only=0
+        startup='confirm'
         while :; do
             choose_profile "$terminal" "$quick_only" || exit 0
             case "$choice" in
@@ -90,16 +127,19 @@
                 0) exit 0 ;;
             esac
             [[ -n $payload ]] || fetch_payload || exit "$?"
-            if bash -c "$payload" fio "$@" --check-space; then
-                break
-            else
-                status=$?
+            status=0
+            FIO_BENCH_STARTUP=$startup bash -c "$payload" fio "$@" --check-space || status=$?
+            startup='checked'
+            if [[ $status == 0 && $choice == 2 ]] && ! command -v sysbench >/dev/null 2>&1; then
+                offer_sysbench_install "$terminal"
+                FIO_BENCH_STARTUP=$startup bash -c "$payload" fio "$@" --check-space || status=$?
             fi
+            [[ $status != 0 ]] || break
             [[ $status == 75 && $choice == 2 ]] || exit "$status"
             quick_only=1
         done
         exec {terminal}>&-
     fi
     [[ -n $payload ]] || fetch_payload || exit "$?"
-    FIO_BENCH_REVISION=$revision exec bash -c "$payload" fio "$@"
+    FIO_BENCH_STARTUP=$startup FIO_BENCH_REVISION=$revision exec bash -c "$payload" fio "$@"
 }
