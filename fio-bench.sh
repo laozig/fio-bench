@@ -28,6 +28,9 @@ GIB = 1024 * MIB
 PRESETS = {"quick": (GIB, 10, 0), "compare": (4 * GIB, 30, 5)}
 DIRECTIONS = (("read", "读取:"), ("write", "写入:"))
 COLORS = ((160, 31), (208, 33), (42, 32))
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
 RESET = "\033[0m"
 
 
@@ -96,6 +99,7 @@ def parse_args():
                         help="重复完整的 8 项测试（默认 1；用 3 做复测）")
     parser.add_argument("--keep-json", action="store_true", help="在当前目录保存原始 JSON、参数和汇总")
     parser.add_argument("--json-dir", type=Path, metavar="DIR", help="将结果保存到指定父目录，隐含 --keep-json")
+    parser.add_argument("--details", action="store_true", help="在主表之后显示 P95/P99 延迟详情")
     parser.add_argument("--no-color", action="store_true", help="禁用颜色（重定向时自动禁用）")
     args = parser.parse_args(sys.argv[2:])
     size, runtime, ramp = PRESETS[args.profile]
@@ -123,7 +127,22 @@ def capture(command):
     return result.stdout
 
 
-def preflight(args):
+def styled(text, code, color):
+    return f"{code}{text}{RESET}" if color else text
+
+
+def display_width(text):
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+
+
+def print_banner(title, color):
+    width = min(60, shutil.get_terminal_size(fallback=(80, 24)).columns)
+    border = styled("=" * width, CYAN, color)
+    padding = " " * max(0, (width - display_width(title)) // 2)
+    print(f"\n{border}\n{styled(padding + title, CYAN, color)}\n{border}")
+
+
+def preflight(args, color):
     paths = {name: shutil.which(name) for name in ("fio", "findmnt")}
     missing = [name for name, path in paths.items() if not path]
     if missing:
@@ -146,9 +165,11 @@ def preflight(args):
     required = args.size + max(128 * MIB, args.size // 10)
     if free < required:
         raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
-    print(f"VPS FIO 硬盘性能测试 · {args.profile} · {version}", flush=True)
-    print(f"目录：{target}；设备：{source}；文件系统：{filesystem}；挂载点：{mountpoint}")
-    print(f"可用：{format_size(free)}；测试文件：{format_size(args.size)}；libaio / Direct I/O")
+    print_banner("VPS FIO 硬盘性能测试", color)
+    print(f"\n{styled('硬盘信息：', YELLOW, color)}")
+    print(f"设备：{source}（{filesystem}）；挂载点：{mountpoint}")
+    print(f"目录：{target}；可用：{format_size(free)}")
+    print(f"\n测试文件：{format_size(args.size)}；{args.profile} / {version} / libaio / Direct I/O")
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     seconds = (args.runtime + args.ramp) * len(WORKLOADS) * len(DIRECTIONS) * args.repeats
@@ -254,12 +275,12 @@ def read_metrics(job, direction, label):
         raise BenchError(f"{label}：缺少或无法读取 {direction} 统计：{error}") from error
 
 
-def benchmark(args, fio, target, archive):
+def benchmark(args, fio, target, archive, color):
     samples = {workload.job_name(direction): []
                for workload in WORKLOADS for direction, _ in DIRECTIONS}
     with tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=target) as directory:
         work = Path(directory)
-        print("正在预写测试文件…", flush=True)
+        print(f"\n{styled('正在初始化测试文件...', YELLOW, color)}", flush=True)
         prepared = run_job(fio, work, archive, args.size, "prepare", "prepare",
                            ["--rw=write", f"--bs={MIB}", "--iodepth=8", "--end_fsync=1"])
         try:
@@ -267,11 +288,14 @@ def benchmark(args, fio, target, archive):
                 raise ValueError("未写满测试文件")
         except (KeyError, TypeError, ValueError) as error:
             raise BenchError(f"prepare：{error}") from error
+        print(styled("初始化完成！", GREEN, color), flush=True)
+        print(f"\n{styled('开始硬盘读写测试...', CYAN, color)}\n", flush=True)
         for repeat in range(1, args.repeats + 1):
             randomness = (["--randrepeat=1", f"--randseed={repeat}"] if args.profile == "compare"
                           else ["--randrepeat=0"])
+            prefix = f"[{repeat}/{args.repeats}] " if args.repeats > 1 else ""
             for workload in WORKLOADS:
-                for direction, _ in DIRECTIONS:
+                for direction, direction_label in DIRECTIONS:
                     name = workload.job_name(direction)
                     label = f"{repeat:02d}-{name}"
                     pattern = f"rand{direction}" if workload.random else direction
@@ -279,10 +303,11 @@ def benchmark(args, fio, target, archive):
                                f"--runtime={args.runtime}s", f"--ramp_time={args.ramp}s", "--time_based",
                                "--group_reporting", "--norandommap", "--allow_file_create=0",
                                "--clat_percentiles=1", "--percentile_list=95:99", *randomness]
-                    print(f"[{repeat}/{args.repeats}] {name} …", end=" ", flush=True)
+                    progress = f"{prefix}正在测试 {workload.title} {direction_label.rstrip(':')} ..."
+                    print(styled(progress, YELLOW, color), end=" ", flush=True)
                     job = run_job(fio, work, archive, args.size, name, label, options)
                     samples[name].append(read_metrics(job, direction, label))
-                    print("完成", flush=True)
+                    print(styled("完成", GREEN, color), flush=True)
     return samples
 
 
@@ -305,59 +330,77 @@ def format_iops(value):
     return f"{value / factor:.{precision}f}{unit}"
 
 
-def speed_cell(metrics, workload, color):
+def speed_cell(metrics, workload, color, compact):
     speed = metrics["mb_s"]["median"]
     precision = 2 if speed < 10 else 1 if speed < 100 else 0
+    width = 9 if compact else 10
     speed_text = f"{speed:.{precision}f}MB/s"
-    speed_block = f" {speed_text:<10} "
+    if len(speed_text) > width:
+        speed_text = f"{speed / 1000:.0f}GB/s"
+    speed_block = f" {speed_text:<{width}} "
     iops = f"{format_iops(metrics['iops']['median']):>5}"
     if color:
         low, high = workload.thresholds
         background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
         speed_block = f"\033[48;5;{background}m\033[38;5;255m{speed_block}{RESET}"
         iops = f"\033[{foreground}m{iops}{RESET}"
-    return f" {speed_block}{iops} ||"
+    return f"{speed_block}{iops}||" if compact else f" {speed_block}{iops} ||"
 
 
 def print_row(label, cells):
-    width = sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in label)
-    print(label + " " * (8 - width) + "".join(cells))
+    print(label + " " * (8 - display_width(label)) + "".join(cells))
 
 
-def print_table(summary, args):
-    color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-             and os.environ.get("TERM", "dumb") != "dumb")
+def print_details(summary, repeats, color):
+    print(f"\n{styled('详细统计：', CYAN, color)}P95/P99 完成延迟（ms）")
+    if repeats > 1:
+        print("主表为各轮中位数；吞吐范围为各轮最小值–最大值。")
+    for workload in WORKLOADS:
+        for direction, label in DIRECTIONS:
+            metrics = summary[workload.job_name(direction)]
+            p95 = metrics["p95_ms"]["median"]
+            p99 = metrics["p99_ms"]["median"]
+            line = f"  {workload.title:<9} {label} {p95:.3g}/{p99:.3g} ms"
+            if repeats > 1:
+                speed = metrics["mb_s"]
+                line += f"；{speed['min']:.4g}–{speed['max']:.4g} MB/s"
+            print(line)
+
+
+def print_table(summary, args, color):
     columns = shutil.get_terminal_size(fallback=(80, 24)).columns
-    group_size = 4 if columns >= 92 else 2 if columns >= 50 else 1
-    print("\nFIO 硬盘测速结果 · 吞吐 MB/s · P95/P99 完成延迟 ms")
-    if args.repeats > 1:
-        print("主表为各轮指标的中位数；MB/s范围为各轮最小值–最大值。")
+    compact = columns < 92
+    cell_width = 18 if compact else 21
+    group_size = 4 if columns >= 8 + 4 * cell_width else 2 if columns >= 8 + 2 * cell_width else 1
+    print_banner("FIO 硬盘测速结果", color)
     for start in range(0, len(WORKLOADS), group_size):
         group = WORKLOADS[start:start + group_size]
         print()
-        print_row("Fio测试:", (f" {workload.title:<11} {'IOPS':>5} ||" for workload in group))
+        if compact:
+            print_row("Fio测试:", (f" {workload.title:<10}{'IOPS':>5}||" for workload in group))
+        else:
+            print_row("Fio测试:", (f" {workload.title:<11} {'IOPS':>5} ||" for workload in group))
         for direction, label in DIRECTIONS:
-            results = [summary[workload.job_name(direction)] for workload in group]
-            print_row(label, (speed_cell(metrics, workload, color) for metrics, workload in zip(results, group)))
-            latencies = (f"{metrics['p95_ms']['median']:.3g}/{metrics['p99_ms']['median']:.3g}"
-                         for metrics in results)
-            print_row("P95/P99", (f" {text:>17} ||" for text in latencies))
-            if args.repeats > 1:
-                ranges = (f"{metrics['mb_s']['min']:.4g}–{metrics['mb_s']['max']:.4g}" for metrics in results)
-                print_row("MB/s范围", (f" {text:>17} ||" for text in ranges))
-    print("\n测速完成。")
+            cells = (speed_cell(summary[workload.job_name(direction)], workload, color, compact)
+                     for workload in group)
+            print_row(label, cells)
+    if args.details or args.repeats > 1:
+        print_details(summary, args.repeats, color)
+    print(f"\n{styled('FIO 硬盘测试完成！', GREEN, color)}")
 
 
 def main():
     args = parse_args()
-    fio, version, target, mount = preflight(args)
+    color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+             and os.environ.get("TERM", "dumb") != "dumb")
+    fio, version, target, mount = preflight(args, color)
     archive = archive_results(args, version, target, mount)
     try:
-        samples = benchmark(args, fio, target, archive)
+        samples = benchmark(args, fio, target, archive, color)
         summary = summarize(samples)
         if archive is not None:
             write_json(archive / "summary.json", {"summary": summary, "samples": samples})
-        print_table(summary, args)
+        print_table(summary, args, color)
     except (BenchError, OSError, Interrupted) as error:
         if archive is not None:
             with suppress(OSError):
