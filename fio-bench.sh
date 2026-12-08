@@ -354,6 +354,42 @@ def health_rows(health):
     return rows
 
 
+def cpu_model(architecture):
+    fields = {}
+    with suppress(OSError):
+        with Path("/proc/cpuinfo").open(encoding="utf-8", errors="replace") as details:
+            for line in details:
+                key, _, value = line.partition(":")
+                if value.strip():
+                    fields.setdefault(key.strip(), value.strip())
+    return next((fields[key] for key in ("model name", "Processor", "Hardware", "cpu") if key in fields),
+                f"型号不可见 · {architecture}")
+
+
+def cpu_topology():
+    threads = os.cpu_count()
+    with suppress(AttributeError, OSError, UnicodeError):
+        available = os.sched_getaffinity(0)
+        if available:
+            threads = len(available)
+            topology = Path("/sys/devices/system/cpu")
+            cores = {(topology / f"cpu{number}" / "topology/thread_siblings_list").read_text(encoding="ascii").strip()
+                     for number in available}
+            if all(cores):
+                return f"{len(cores)} 核 / {threads} 线程"
+    return f"{threads} 线程（核心数不可见）" if threads is not None else "不可见"
+
+
+def memory_capacity():
+    with suppress(OSError):
+        with Path("/proc/meminfo").open(encoding="ascii", errors="replace") as details:
+            for line in details:
+                match = re.fullmatch(r"MemTotal:\s+(\d+)\s+kB", line.strip())
+                if match:
+                    return int(match.group(1)) * 1024
+    return None
+
+
 def preflight(args, target, plan, color, width):
     paths = {name: shutil.which(name) for name in ("fio", "findmnt")}
     missing = [name for name, path in paths.items() if not path]
@@ -383,6 +419,10 @@ def preflight(args, target, plan, color, width):
     report_header(width, color)
     section("一", "测试环境", color)
     field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
+    field("CPU 型号", cpu_model(system.machine), width, color)
+    field("CPU 核心", cpu_topology(), width, color)
+    memory = memory_capacity()
+    field("内存容量", format_size(memory) if memory is not None else "不可见", width, color)
     field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
     field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
     if any(case.sync for case in plan):
@@ -689,8 +729,24 @@ def highlight_pair(label, values, width, color):
         field("", f"写 {right}", width, color)
 
 
+def io_score(summary):
+    ratios = []
+    for workload in WORKLOADS:
+        for direction, _ in DIRECTIONS:
+            speed = result_value(summary, workload.job_name(direction), "mb_s")
+            if speed is None:
+                return None
+            ratios.append(speed / workload.thresholds[1])
+    if 0 in ratios:
+        return 0
+    return round(100 * math.exp(statistics.mean(math.log(ratio) for ratio in ratios)))
+
+
 def print_highlights(summary, width, color):
     section("四", "性能一览", color)
+    score = io_score(summary)
+    if score is not None:
+        field("磁盘评分", f"{score} 分（参考 100）", width, color)
     for random_io, metric, title in ((False, "mb_s", "最佳顺序"), (True, "iops", "最佳随机")):
         values = []
         for direction, _ in DIRECTIONS:
