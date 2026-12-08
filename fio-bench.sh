@@ -619,17 +619,16 @@ def print_cpu_info(architecture, sysbench, width, color):
     utilization = cpu_utilization()
     if utilization is not None:
         status.append(f"利用率 {utilization:.0f}%")
-    if status:
-        field_parts("CPU 状态", status, width, color)
     caches = cpu_cache(processor)
-    if caches:
-        field_parts("CPU 缓存", caches, width, color)
-    if x86 and flags:
-        field_parts("指令集", cpu_instruction_set(flags), width, color)
+    instructions = cpu_instruction_set(flags) if x86 and flags else []
+    details = [(label, parts) for label, parts in (("CPU 状态", status), ("CPU 缓存", caches), ("指令集", instructions))
+               if parts]
+    for label, parts in details:
+        field_parts(label, parts, width, color)
     rate = sysbench_cpu(sysbench) if sysbench else None
     if rate is not None:
         field_parts("CPU 测速", [f"Sysbench 单线程 {rate:,.2f} 次/秒"], width, color)
-    return model, topology, rate
+    return [("CPU", [model, topology]), *details], rate
 
 
 def pci_devices():
@@ -742,41 +741,53 @@ def print_environment(profile, width, color):
     distribution = distribution_name()
     if distribution:
         field("操作系统", distribution, width, color)
-    field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
+    kernel = f"{system.sysname} {system.release}"
+    field("系统内核", f"{kernel} · {system.machine}", width, color)
+    status = []
     uptime = uptime_label()
     if uptime:
         field("运行时间", uptime, width, color)
+        status.append(f"运行 {uptime}")
     with suppress(OSError):
-        field("负载", ", ".join(f"{average:.2f}" for average in os.getloadavg()), width, color)
+        load = ", ".join(f"{average:.2f}" for average in os.getloadavg())
+        field("负载", load, width, color)
+        status.append(f"负载 {load}")
     processes = process_status()
     if processes:
         field_parts("进程", processes, width, color)
-    field_parts("区域设置", regional_settings(), width, color)
+    region = regional_settings()
+    field_parts("区域设置", region, width, color)
 
     models = pci_models()
     dmi = Path("/sys/class/dmi/id")
     bios_vendor, bios_version = (device_label(read_text(dmi / name)) for name in ("bios_vendor", "bios_version"))
-    if bios_vendor or bios_version or any(models[label] for label in ("芯片组", "声卡", "网卡")):
+    bios = [part for part in (bios_vendor, f"版本 {bios_version}" if bios_version else "") if part]
+    if bios or any(models[label] for label in ("芯片组", "声卡", "网卡")):
         print("\n" + styled("  主板与外设", BOLD, color))
-        bios = [bios_vendor, f"版本 {bios_version}" if bios_version else ""]
-        if any(bios):
-            field_parts("BIOS", [part for part in bios if part], width, color)
+        field_parts("BIOS", bios, width, color)
         for label in ("芯片组", "声卡", "网卡"):
             for index, model in enumerate(models[label]):
                 field(label if index == 0 else "", model, width, color)
 
     print("\n" + styled("  CPU、显卡与内存", BOLD, color))
     tool = shutil.which("sysbench") if profile == "deep" else None
-    model, topology, cpu_rate = print_cpu_info(system.machine, tool, width, color)
+    cpu_rows, cpu_rate = print_cpu_info(system.machine, tool, width, color)
     for index, gpu in enumerate(models["显卡"] or ["未发现可见的 PCI 显卡"]):
         field("显卡" if index == 0 else "", gpu, width, color)
     memory = print_memory_status(width, color)
-    field_parts("内存线索", memory_virtualization(), width, color)
+    memory_hints = memory_virtualization()
+    field_parts("内存线索", memory_hints, width, color)
     if profile != "deep":
         return []
     memory_rates = print_memory_benchmark(tool, width, color)
-    overview = [("系统", [distribution or f"{system.sysname} {system.release}", system.machine]),
-                ("CPU", [model, topology]), ("内存", memory)]
+    system_rows = (("系统", [part for part in (distribution, kernel, system.machine) if part]),
+                   ("系统状态", status), ("进程", processes), ("区域设置", region),
+                   ("BIOS", bios), ("网卡", models["网卡"][:1]))
+    overview = [(label, parts) for label, parts in system_rows if parts]
+    overview.extend(cpu_rows)
+    if models["显卡"]:
+        overview.append(("显卡", models["显卡"][:1]))
+    overview.extend((("内存", memory), ("内存线索", memory_hints)))
     sysbench = [f"CPU 单线程 {cpu_rate:,.2f} 次/秒"] if cpu_rate is not None else []
     if memory_rates:
         bandwidth = " / ".join(f"{rate:,.1f}" for rate in memory_rates)
@@ -808,6 +819,7 @@ def preflight(args, target, plan, color, width):
     free = disk.free
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     health = device_health(source)
+    health_fields = health_rows(health, details=args.health)
     if args.profile == "deep":
         print("\n" + styled("深测前 · 硬件明细", BOLD + CYAN, color))
     else:
@@ -815,7 +827,7 @@ def preflight(args, target, plan, color, width):
     overview = print_environment(args.profile, width, color)
     section("二", "磁盘与空间", color)
     field("测试设备", f"{source} · {filesystem}", width, color)
-    for label, value in health_rows(health, details=args.health):
+    for label, value in health_fields:
         field(label, value, width, color)
     capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
     if display_width(capacity) <= width - FIELD_WIDTH:
@@ -832,20 +844,26 @@ def preflight(args, target, plan, color, width):
     seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
     field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
     field("测试计划", f"{jobs} 项 · 约 {seconds}s", width, color)
-    field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
-    if any(case.sync for case in plan):
-        field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
+    io_mode = "libaio / Direct I/O"
+    sync_mode = "psync / 缓冲写 + fdatasync" if any(case.sync for case in plan) else ""
+    field("I/O 引擎", f"{version} · {io_mode}", width, color)
+    if sync_mode:
+        field("同步写项", sync_mode, width, color)
     if args.write_budget is not None:
         field("限写预算", format_size(args.write_budget), width, color)
     if overview:
-        device = [f"{source} · {filesystem}"]
-        if health.get("interface"):
-            device.append(health["interface"])
-        device.append(f"可用 {format_size(free)} / {format_size(disk.total)}")
+        device = [f"{source} · {filesystem}", *(health[key] for key in ("model", "interface") if health.get(key))]
+        space = [f"总计 {format_size(disk.total)}", f"已用 {format_size(disk.used)} ({percent:.0f}%)",
+                 f"可用 {format_size(free)}"]
+        overview.extend((("磁盘", device), ("磁盘空间", space)))
+        diagnostics = [f"{label} {value}" for label, value in health_fields if label not in ("设备型号", "磁盘接口")]
+        if diagnostics:
+            overview.append(("磁盘健康", diagnostics))
         config = [mode, format_size(args.size), f"{args.repeats} 轮", version]
         if args.write_budget is not None:
             config.append(f"限写 {format_size(args.write_budget)}")
-        overview.extend((("磁盘", device), ("测试配置", config)))
+        engines = [io_mode, f"同步 {sync_mode}"] if sync_mode else [io_mode]
+        overview.extend((("测试配置", config), ("I/O 引擎", engines)))
     sys.stdout.flush()
     return fio, version, overview
 
