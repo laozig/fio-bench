@@ -8,9 +8,11 @@ exec python3 - "${0##*/}" "$@" <<'PYTHON'
 import argparse
 import fcntl
 import json
+import locale
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -161,19 +163,23 @@ def parse_args():
     return args
 
 
-def system_test_directory():
+def system_test_directories():
     root = Path("/")
     root_device = root.stat().st_dev
     candidates = [Path("/var/tmp"), Path("/tmp")]
     with suppress(RuntimeError):
         candidates.append(Path.home())
+    directories = []
     for candidate in (*candidates, root):
         if not candidate.is_absolute():
             continue
         with suppress(OSError, RuntimeError):
             directory = candidate.resolve(strict=True)
-            if directory.is_dir() and directory.stat().st_dev == root_device and os.access(directory, os.W_OK | os.X_OK):
-                return directory
+            if (directory not in directories and directory.is_dir() and directory.stat().st_dev == root_device
+                    and os.access(directory, os.W_OK | os.X_OK)):
+                directories.append(directory)
+    if directories:
+        return directories
     raise BenchError("系统根文件系统没有可写的测速目录；请确认 /var/tmp 或用户目录位于该文件系统且可写")
 
 
@@ -232,13 +238,25 @@ def check_disk_space(target, size):
     return disk
 
 
-def capture(command, timeout=None):
+def capture(command, timeout=None, env=None):
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, errors="replace", check=False, timeout=timeout)
+                            text=True, errors="replace", check=False, timeout=timeout, env=env)
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()
         raise BenchError(f"{Path(command[0]).name} 退出码 {result.returncode}：{detail}")
     return result.stdout
+
+
+def optional_output(command, timeout=2):
+    with suppress(BenchError, OSError, subprocess.TimeoutExpired):
+        return capture(command, timeout=timeout, env=dict(os.environ, LC_ALL="C")).strip()
+    return None
+
+
+def read_text(path):
+    with suppress(OSError):
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    return ""
 
 
 def styled(text, code, color):
@@ -431,54 +449,216 @@ def health_rows(health, details=False):
     return rows
 
 
-def cpu_model(architecture):
-    fields = {}
+def distribution_name():
+    release = read_text("/etc/os-release") or read_text("/usr/lib/os-release")
+    match = re.search(r"^PRETTY_NAME=(.+)$", release, flags=re.MULTILINE)
+    if match:
+        with suppress(ValueError):
+            return device_label(" ".join(shlex.split(match[1])))
+    return ""
+
+
+def uptime_label():
+    match = re.match(r"([0-9]+)(?:\.[0-9]+)?(?:\s|$)", read_text("/proc/uptime"))
+    if match:
+        days, minutes = divmod(int(match[1]) // 60, 1440)
+        hours, minutes = divmod(minutes, 60)
+        return f"{days} 天 {hours} 小时 {minutes} 分钟"
+    return ""
+
+
+def process_status():
+    parts = []
+    sessions = optional_output(["who"])
+    if sessions is not None:
+        users = {line.split(None, 1)[0] for line in sessions.splitlines() if line.strip()}
+        parts.append(f"{len(users)} 登录用户")
     with suppress(OSError):
-        with Path("/proc/cpuinfo").open(encoding="utf-8", errors="replace") as details:
-            for line in details:
-                key, _, value = line.partition(":")
-                if value.strip():
-                    fields.setdefault(key.strip(), value.strip())
-    return next((fields[key] for key in ("model name", "Processor", "Hardware", "cpu") if key in fields),
-                f"型号不可见 · {architecture}")
+        processes = sum(entry.name.isdecimal() for entry in Path("/proc").iterdir())
+        parts.append(f"{processes} 进程")
+    services = optional_output(["systemctl", "list-units", "--type=service", "--all",
+                                "--no-legend", "--no-pager", "--plain", "--full"])
+    if services is not None:
+        active = total = 0
+        for line in services.splitlines():
+            columns = line.split(None, 3)
+            if len(columns) >= 3 and columns[0].endswith(".service") and columns[1] == "loaded":
+                total += 1
+                active += columns[2] == "active"
+        parts.append(f"服务 {active}/{total} 活跃")
+    return parts
 
 
-def cpu_topology():
-    threads = os.cpu_count()
-    with suppress(AttributeError, OSError, UnicodeError):
-        available = os.sched_getaffinity(0)
-        if available:
-            threads = len(available)
-            topology = Path("/sys/devices/system/cpu")
-            cores = {(topology / f"cpu{number}" / "topology/thread_siblings_list").read_text(encoding="ascii").strip()
-                     for number in available}
-            if all(cores):
-                return f"{len(cores)} 核 / {threads} 线程"
+def regional_settings():
+    name = locale.setlocale(locale.LC_CTYPE)
+    parts = [name] if "." in name else [name, locale.nl_langinfo(locale.CODESET)]
+    zone = os.environ.get("TZ")
+    if zone is None:
+        with suppress(OSError):
+            zone = os.readlink("/etc/localtime").partition("/zoneinfo/")[2]
+    zone = (zone or "").lstrip(":").rsplit("/zoneinfo/", 1)[-1]
+    local_time = datetime.now().astimezone().strftime("%Z %z").strip()
+    if re.fullmatch(r"[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)+", zone):
+        local_time = f"{zone} {local_time}"
+    return [device_label(part) for part in (*parts, local_time) if part]
+
+
+def cpu_fields(number):
+    fields = {}
+    selected = {}
+    for block in read_text("/proc/cpuinfo").split("\n\n"):
+        details = {}
+        for line in block.splitlines():
+            key, _, value = line.partition(":")
+            if value.strip():
+                details[key.strip()] = value.strip()
+        for key, value in details.items():
+            fields.setdefault(key, value)
+        if details.get("processor") == str(number):
+            selected = details
+    fields.update(selected)
+    return fields
+
+
+def cpu_topology(available, directory):
+    threads = len(available) or os.cpu_count()
+    if available:
+        cores = {read_text(directory / f"cpu{number}/topology/thread_siblings_list") for number in available}
+        if all(cores):
+            return f"{len(cores)} 核 / {threads} 线程"
     return f"{threads} 线程（核心数不可见）" if threads is not None else "不可见"
 
 
-def gpu_models():
-    lspci = shutil.which("lspci")
-    if lspci:
-        with suppress(OSError, subprocess.TimeoutExpired):
-            probe = subprocess.run([lspci, "-Dnn"], capture_output=True, text=True, errors="replace", timeout=3)
-            if probe.returncode == 0:
-                models = re.findall(r"\[03[0-9a-f]{2}\]: *([^\n]+)", probe.stdout, flags=re.IGNORECASE)
-                if models:
-                    return [model.strip() for model in models]
-    models = []
-    vendors = {"8086": "Intel", "10de": "NVIDIA", "1002": "AMD"}
+def cpu_frequency(fields, directory):
+    for value, scale in ((fields.get("cpu MHz", ""), 1),
+                         (read_text(directory / "cpufreq/scaling_cur_freq"), 1000)):
+        with suppress(ValueError):
+            frequency = float(value) / scale
+            if math.isfinite(frequency) and frequency > 0:
+                return frequency
+    return None
+
+
+def cpu_counters():
+    with suppress(OSError, ValueError):
+        with Path("/proc/stat").open(encoding="ascii", errors="replace") as details:
+            name, *values = details.readline().split()
+        ticks = [int(value) for value in values[:8]]
+        if name == "cpu" and len(ticks) >= 5:
+            return sum(ticks), sum(ticks[3:5]) + sum(ticks[7:8])
+    return None
+
+
+def cpu_utilization():
+    before = cpu_counters()
+    if before is not None:
+        time.sleep(0.2)
+        after = cpu_counters()
+        if after is not None and after[0] > before[0]:
+            idle = after[1] - before[1]
+            return min(100, max(0, 100 * (1 - idle / (after[0] - before[0]))))
+    return None
+
+
+def cpu_cache(directory):
+    sizes = {}
+    for index in sorted((directory / "cache").glob("index*")):
+        level, kind = (read_text(index / name) for name in ("level", "type"))
+        size = re.fullmatch(r"([0-9]+)([KMG])", read_text(index / "size"))
+        if not level.isdecimal() or not size or kind not in ("Data", "Instruction", "Unified"):
+            continue
+        suffix = {"Data": "d", "Instruction": "i", "Unified": ""}[kind]
+        sizes[f"L{level}{suffix}"] = int(size[1]) * 1024 ** ("KMG".index(size[2]) + 1)
+    return [f"{key} {format_size(size)}" for key, size in sorted(sizes.items()) if size]
+
+
+def cpu_instruction_set(flags):
+    features = (("VT-x/AMD-V", bool(flags & {"vmx", "svm"})), ("AES-NI", "aes" in flags),
+                ("AVX2", "avx2" in flags), ("BMI1/2", {"bmi1", "bmi2"} <= flags),
+                ("EPT/NPT", bool(flags & {"ept", "npt"})))
+    return [f"{label} {'✔' if present else '✘'}" for label, present in features]
+
+
+def sysbench_cpu(tool):
+    output = optional_output([tool, "cpu", "--threads=1", "--time=3", "--cpu-max-prime=10000", "run"], timeout=6)
+    rate = re.search(r"^\s*events per second:\s*([0-9]+(?:\.[0-9]+)?)\s*$", output or "", flags=re.MULTILINE)
+    if rate:
+        events = float(rate[1])
+        if math.isfinite(events) and events > 0:
+            return events
+    return None
+
+
+def print_cpu_info(architecture, sysbench, width, color):
+    available = set()
+    with suppress(AttributeError, OSError):
+        available = os.sched_getaffinity(0)
+    number = min(available, default=0)
+    directory = Path("/sys/devices/system/cpu")
+    processor = directory / f"cpu{number}"
+    fields = cpu_fields(number)
+    model = next((fields[key] for key in ("model name", "Processor", "Hardware", "cpu") if key in fields), "型号不可见")
+    field("CPU 型号", device_label(model), width, color)
+    field("CPU 核心", cpu_topology(available, directory), width, color)
+    x86 = re.fullmatch(r"x86_64|i[3-6]86", architecture) is not None
+    flags = set(fields.get("flags", "").split())
+    status = []
+    if x86 and (flags or architecture == "x86_64"):
+        status.append("32/64 位" if architecture == "x86_64" or "lm" in flags else "32 位")
+    if fields.get("stepping", "").isdecimal():
+        status.append(f"步进 {fields['stepping']}")
+    frequency = cpu_frequency(fields, processor)
+    if frequency is not None:
+        status.append(f"{frequency:.1f} MHz")
+    utilization = cpu_utilization()
+    if utilization is not None:
+        status.append(f"利用率 {utilization:.0f}%")
+    if status:
+        field_parts("CPU 状态", status, width, color)
+    caches = cpu_cache(processor)
+    if caches:
+        field_parts("CPU 缓存", caches, width, color)
+    if x86 and flags:
+        field_parts("指令集", cpu_instruction_set(flags), width, color)
+    if sysbench:
+        rate = sysbench_cpu(sysbench)
+        if rate is not None:
+            field_parts("CPU 测速", [f"Sysbench 单线程 {rate:,.2f} 次/秒"], width, color)
+
+
+def pci_devices():
+    output = optional_output(["lspci", "-Dnn"], timeout=3) or ""
+    devices = re.findall(r"\[([0-9a-f]{4})\]:[ \t]+([^\n]+)", output, flags=re.IGNORECASE)
+    if devices:
+        for category, model in devices:
+            yield category.lower(), device_label(model)
+        return
+    vendors = {"8086": "Intel", "10de": "NVIDIA", "1002": "AMD", "1af4": "Red Hat/VirtIO"}
     for device in sorted(Path("/sys/bus/pci/devices").glob("*")):
-        with suppress(OSError):
-            if not (device / "class").read_text(encoding="ascii").startswith("0x03"):
-                continue
-            vendor, product = ((device / name).read_text(encoding="ascii").strip()[2:] for name in ("vendor", "device"))
+        category = re.fullmatch(r"0x([0-9a-f]{4})[0-9a-f]{2}", read_text(device / "class"))
+        vendor, product, revision = (read_text(device / name)[2:] for name in ("vendor", "device", "revision"))
+        if category and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", f"{vendor}:{product}"):
             model = f"{vendors.get(vendor, 'PCI')} [{vendor}:{product}]"
-            with suppress(OSError):
-                revision = (device / "revision").read_text(encoding="ascii").strip()[2:]
-                if revision:
-                    model += f" (rev {revision})"
-            models.append(model)
+            if re.fullmatch(r"[0-9a-f]{2}", revision):
+                model += f" (rev {revision})"
+            yield category[1], model
+
+
+def pci_models():
+    models = {"芯片组": [], "声卡": [], "网卡": [], "显卡": []}
+    for category, model in pci_devices():
+        if category in ("0600", "0601"):
+            label = "芯片组"
+        elif category in ("0401", "0403"):
+            label = "声卡"
+        elif category.startswith("02"):
+            label = "网卡"
+        elif category.startswith("03"):
+            label = "显卡"
+        else:
+            continue
+        if model and model not in models[label]:
+            models[label].append(model)
     return models
 
 
@@ -521,26 +701,21 @@ def memory_virtualization():
 def sysbench_memory(tool, operation):
     command = [tool, "memory", "--threads=1", "--time=2", "--memory-block-size=1M", "--memory-total-size=1G",
                "--memory-access-mode=seq", f"--memory-oper={operation}", "run"]
-    try:
-        probe = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=4,
-                               env=dict(os.environ, LC_ALL="C"))
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    rate = re.search(r"\(([0-9]+(?:\.[0-9]+)?)\s+MiB/sec\)", probe.stdout)
-    if probe.returncode or not rate:
+    output = optional_output(command, timeout=4) or ""
+    rate = re.search(r"\(([0-9]+(?:\.[0-9]+)?)\s+MiB/sec\)", output)
+    if not rate:
         return None
     bandwidth = float(rate.group(1))
     if not math.isfinite(bandwidth) or bandwidth <= 0:
         return None
-    latency = re.search(r"^[ \t]*avg:[ \t]+([0-9]+(?:\.[0-9]+)?)[ \t]*$", probe.stdout, flags=re.MULTILINE)
+    latency = re.search(r"^[ \t]*avg:[ \t]+([0-9]+(?:\.[0-9]+)?)[ \t]*$", output, flags=re.MULTILINE)
     average = float(latency.group(1)) if latency else None
     return bandwidth, average if average is not None and math.isfinite(average) else None
 
 
-def print_memory_benchmark(width, color):
-    tool = shutil.which("sysbench")
+def print_memory_benchmark(tool, width, color):
     if not tool:
-        field_parts("Sysbench", ["未安装，跳过内存测速"], width, color)
+        field_parts("Sysbench", ["未安装，跳过 CPU 和内存测速"], width, color)
         return
     results = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
     if any(result is None for result in results):
@@ -552,17 +727,45 @@ def print_memory_benchmark(width, color):
         field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
 
 
-def warn_legacy_test_files(target):
-    for directory in sorted(target.glob(f".fio-bench.{TEMP_SUFFIX}")):
-        with suppress(OSError):
-            info = directory.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-                continue
-            path = directory / "testfile"
-            data = path.lstat()
-            if stat.S_ISREG(data.st_mode) and data.st_uid == os.geteuid():
-                print(f"提示：发现旧版测速文件 {path}（{format_size(data.st_size)}）；"
-                      "请确认旧测速已结束后再删除。", file=sys.stderr)
+def print_environment(profile, width, color):
+    system = os.uname()
+    section("一", "测试环境", color)
+    print(styled("  系统状态", BOLD, color))
+    distribution = distribution_name()
+    if distribution:
+        field("操作系统", distribution, width, color)
+    field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
+    uptime = uptime_label()
+    if uptime:
+        field("运行时间", uptime, width, color)
+    with suppress(OSError):
+        field("负载", ", ".join(f"{average:.2f}" for average in os.getloadavg()), width, color)
+    processes = process_status()
+    if processes:
+        field_parts("进程", processes, width, color)
+    field_parts("区域设置", regional_settings(), width, color)
+
+    models = pci_models()
+    dmi = Path("/sys/class/dmi/id")
+    bios_vendor, bios_version = (device_label(read_text(dmi / name)) for name in ("bios_vendor", "bios_version"))
+    if bios_vendor or bios_version or any(models[label] for label in ("芯片组", "声卡", "网卡")):
+        print("\n" + styled("  主板与外设", BOLD, color))
+        bios = [bios_vendor, f"版本 {bios_version}" if bios_version else ""]
+        if any(bios):
+            field_parts("BIOS", [part for part in bios if part], width, color)
+        for label in ("芯片组", "声卡", "网卡"):
+            for index, model in enumerate(models[label]):
+                field(label if index == 0 else "", model, width, color)
+
+    print("\n" + styled("  CPU、显卡与内存", BOLD, color))
+    tool = shutil.which("sysbench") if profile == "deep" else None
+    print_cpu_info(system.machine, tool, width, color)
+    for index, gpu in enumerate(models["显卡"] or ["未发现可见的 PCI 显卡"]):
+        field("显卡" if index == 0 else "", gpu, width, color)
+    print_memory_status(width, color)
+    field_parts("内存线索", memory_virtualization(), width, color)
+    if profile == "deep":
+        print_memory_benchmark(tool, width, color)
 
 
 def preflight(args, target, plan, color, width):
@@ -577,39 +780,22 @@ def preflight(args, target, plan, color, width):
         raise BenchError(f"{fio} 不是预期的 Flexible I/O Tester（版本输出：{version!r}）")
     if not target.is_dir():
         raise BenchError(f"测试目标必须是目录：{target}")
-    mounts = capture([paths["findmnt"], "--json", "--target", str(target), "--output", "SOURCE,FSTYPE,TARGET"])
+    mounts = capture([paths["findmnt"], "--json", "--target", str(target), "--output", "SOURCE,FSTYPE"])
     try:
         mount = json.loads(mounts)["filesystems"][0]
-        source, filesystem, mountpoint = (mount[key] for key in ("source", "fstype", "target"))
+        source, filesystem = (mount[key] for key in ("source", "fstype"))
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
-    warn_legacy_test_files(target)
     disk = check_disk_space(target, args.size)
     free = disk.free
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     health = device_health(source)
-    system = os.uname()
     report_header(width, color)
-    section("一", "测试环境", color)
-    field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
-    field("CPU 型号", cpu_model(system.machine), width, color)
-    field("CPU 核心", cpu_topology(), width, color)
-    for index, gpu in enumerate(gpu_models() or ["未发现可见的 PCI 显卡"]):
-        field("显卡" if index == 0 else "", gpu, width, color)
-    print_memory_status(width, color)
-    field_parts("内存线索", memory_virtualization(), width, color)
-    if args.profile == "deep":
-        print_memory_benchmark(width, color)
-    field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
-    field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
-    if any(case.sync for case in plan):
-        field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
-    section("二", "磁盘与挂载", color)
+    print_environment(args.profile, width, color)
+    section("二", "磁盘与空间", color)
     field("测试设备", f"{source} · {filesystem}", width, color)
     for label, value in health_rows(health, details=args.health):
         field(label, value, width, color)
-    field("测试目录", str(target), width, color)
-    field("挂载点", str(mountpoint), width, color)
     capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
     if display_width(capacity) <= width - FIELD_WIDTH:
         field("磁盘空间", capacity, width, color, STORAGE_BADGE)
@@ -623,7 +809,11 @@ def preflight(args, target, plan, color, width):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     jobs = len(plan) * args.repeats
     seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
+    field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
     field("测试计划", f"{jobs} 项 · 约 {seconds}s", width, color)
+    field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
+    if any(case.sync for case in plan):
+        field("同步写项", "psync / 缓冲写 + fdatasync", width, color)
     if args.write_budget is not None:
         field("限写预算", format_size(args.write_budget), width, color)
     sys.stdout.flush()
@@ -735,32 +925,111 @@ def read_metrics(job, direction, label, case):
 
 def trace_memory():
     memory = Path("/dev/shm")
-    with suppress(BenchError, OSError):
-        if memory.is_dir() and capture(["findmnt", "-n", "-o", "FSTYPE", "--target", str(memory)]).strip() == "tmpfs":
+    with suppress(BenchError, OSError, subprocess.TimeoutExpired):
+        if memory.is_dir() and capture(["findmnt", "-n", "-o", "FSTYPE", "--target", str(memory)], timeout=3).strip() == "tmpfs":
             return memory
     return None
 
 
+@contextmanager
+def locked_workspace(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_dev != path.parent.stat().st_dev:
+            raise PermissionError
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(path.lstat(), info):
+            raise FileNotFoundError
+        yield descriptor, info
+    finally:
+        os.close(descriptor)
+
+
+def workspace_file(descriptor, name, device):
+    info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+    if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1 and info.st_dev == device:
+        return info
+    return None
+
+
 def remove_stale_trace_dirs(memory):
+    removed = 0
     for path in memory.glob(f"{TRACE_PREFIX}{TEMP_SUFFIX}"):
-        with suppress(OSError), ExitStack() as cleanup:
-            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            cleanup.callback(os.close, descriptor)
-            info = os.fstat(descriptor)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                continue
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            marker = os.stat(TRACE_MARKER, dir_fd=descriptor, follow_symlinks=False)
-            if not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.geteuid() or marker.st_size:
+        with suppress(OSError), locked_workspace(path) as (descriptor, info):
+            marker = workspace_file(descriptor, TRACE_MARKER, info.st_dev)
+            if marker is None or marker.st_size:
                 continue
             logs = set(os.listdir(descriptor)) - {TRACE_MARKER}
-            if any(not TRACE_LOG.fullmatch(name) for name in logs):
+            if any(not TRACE_LOG.fullmatch(name) or workspace_file(descriptor, name, info.st_dev) is None for name in logs):
                 continue
             for name in logs:
                 os.unlink(name, dir_fd=descriptor)
             os.unlink(TRACE_MARKER, dir_fd=descriptor)
             if os.path.samestat(path.lstat(), info):
                 path.rmdir()
+                removed += 1
+    return removed
+
+
+def legacy_testfile(descriptor, device):
+    if os.listdir(descriptor) == ["testfile"]:
+        return workspace_file(descriptor, "testfile", device)
+    return None
+
+
+def find_legacy_files(directories):
+    for directory in directories:
+        for path in sorted(directory.glob(f".fio-bench.{TEMP_SUFFIX}")):
+            with suppress(OSError), locked_workspace(path) as (descriptor, info):
+                data = legacy_testfile(descriptor, info.st_dev)
+                if data is not None:
+                    yield path, info, data
+
+
+def approve_legacy_cleanup(files, interactive):
+    with ExitStack() as stack:
+        reader, screen = None, sys.stderr
+        if interactive:
+            with suppress(OSError):
+                input_tty = stack.enter_context(open("/dev/tty", encoding="utf-8", errors="replace"))
+                screen = stack.enter_context(open("/dev/tty", "w", encoding="utf-8", errors="replace"))
+                reader = input_tty
+        for path, _, data in files:
+            print(f"提示：发现旧版测试文件 {path / 'testfile'}（{format_size(data.st_size)}）", file=screen)
+        if reader is not None:
+            print("只有确认旧测速已全部结束才能删除。删除以上文件？[y/N] ", end="", file=screen, flush=True)
+            return reader.readline().strip().lower() in ("y", "yes")
+        print("旧版文件没有运行锁，未自动删除。", file=screen)
+    return False
+
+
+def remove_legacy_file(path, previous_dir, previous_data):
+    with suppress(OSError), locked_workspace(path) as (descriptor, info):
+        data = legacy_testfile(descriptor, info.st_dev)
+        if (data is None or not os.path.samestat(info, previous_dir) or not os.path.samestat(data, previous_data)
+                or data.st_ctime_ns != previous_data.st_ctime_ns):
+            return False
+        os.unlink("testfile", dir_fd=descriptor)
+        with suppress(OSError):
+            if os.path.samestat(path.lstat(), info):
+                path.rmdir()
+        return True
+    return False
+
+
+def cleanup_previous_runs(directories, interactive=False):
+    memory = trace_memory()
+    traces = remove_stale_trace_dirs(memory) if memory is not None else 0
+    if traces:
+        print(f"启动清理：已清理 {traces} 个残留的采样目录。", file=sys.stderr)
+    files = list(find_legacy_files(directories))
+    if files and approve_legacy_cleanup(files, interactive):
+        removed = sum(remove_legacy_file(*record) for record in files)
+        if removed:
+            print(f"启动清理：已删除 {removed} 个旧版测试文件。", file=sys.stderr)
+        if removed < len(files):
+            print("提示：部分旧版文件已变化或无法安全删除，未处理。", file=sys.stderr)
 
 
 @contextmanager
@@ -822,10 +1091,8 @@ def benchmark(args, fio, target, plan, color, width):
     total_steps = args.repeats * len(plan)
     with ExitStack() as cleanup:
         trace_fd = None
-        memory = trace_memory()
-        if memory is not None:
-            remove_stale_trace_dirs(memory)
         if any(case.trace for case in plan):
+            memory = trace_memory()
             if memory is None:
                 raise BenchError("持续吞吐采样需要 /dev/shm 挂载为 tmpfs，以免结果落盘")
             trace_fd = cleanup.enter_context(trace_workspace(memory))
@@ -1186,9 +1453,15 @@ def recorded_plan(metadata):
 
 def main():
     args = parse_args()
+    if args.check_space or not args.diff:
+        directories = system_test_directories()
+        target = directories[0]
+        startup = os.environ.get("FIO_BENCH_STARTUP")
+        if startup != "checked":
+            cleanup_previous_runs(directories, interactive=args.check_space and startup == "confirm")
     if args.check_space:
         try:
-            check_disk_space(system_test_directory(), args.size)
+            check_disk_space(target, args.size)
         except InsufficientSpace as error:
             if args.profile != "deep" or error.free < required_space(PRESETS["quick"][0]):
                 raise
@@ -1209,7 +1482,6 @@ def main():
         section("一", changes["title"], color)
         print_comparison(changes)
         return
-    target = system_test_directory()
     plan = build_plan(args)
     baseline = load_report(args.baseline) if args.baseline else None
     fio, version = preflight(args, target, plan, color, width)
