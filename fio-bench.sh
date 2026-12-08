@@ -346,8 +346,8 @@ def meter(value, total, length, color, minimum=0):
     return styled(" " * filled, "\033[48;5;37m", True) + styled(" " * remaining, "\033[48;5;238m", True)
 
 
-def show_progress(completed, total, title, width):
-    prefix = meter(completed, total, min(16, max(6, width - 28)), True)
+def show_progress(completed, total, title, width, color):
+    prefix = meter(completed, total, min(16, max(6, width - 28)), color)
     status = f"{prefix}  {completed:02d}/{total:02d}  {title}"
     print("\r\033[2K" + pad(status, width - 1).rstrip(), end="", flush=True)
 
@@ -704,24 +704,40 @@ def sysbench_memory(tool, operation):
     if rate:
         bandwidth = float(rate.group(1))
         if math.isfinite(bandwidth) and bandwidth > 0:
-            return bandwidth
+            latency = re.search(r"^[ \t]*avg:[ \t]+([0-9]+(?:\.[0-9]+)?)[ \t]*$", output, flags=re.MULTILINE)
+            average = float(latency.group(1)) if latency else None
+            return bandwidth, average if average is not None and math.isfinite(average) else None
     return None
 
 
-def sysbench_overview():
+def describe_sysbench(details, width, color):
     tool = shutil.which("sysbench")
     if not tool:
+        if details:
+            field_parts("Sysbench", ["未安装，跳过 CPU 和内存测速"], width, color)
         return []
     cpu_rate = sysbench_cpu(tool)
-    parts = [f"CPU 单线程 {cpu_rate:,.2f} 次/秒"] if cpu_rate is not None else []
-    memory_rates = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
-    if all(rate is not None for rate in memory_rates):
-        bandwidth = " / ".join(f"{rate:,.1f}" for rate in memory_rates)
-        parts.append(f"内存读/写 {bandwidth} MiB/s")
+    parts = []
+    if cpu_rate is not None:
+        result = f"单线程 {cpu_rate:,.2f} 次/秒"
+        parts.append(f"CPU {result}")
+        if details:
+            field_parts("CPU 测速", [f"Sysbench {result}"], width, color)
+    results = [sysbench_memory(tool, direction) for direction, _ in DIRECTIONS]
+    if all(result is not None for result in results):
+        speeds = [f"{rate:,.1f}" for rate, _ in results]
+        parts.append(f"内存读/写 {' / '.join(speeds)} MiB/s")
+        if details:
+            field_parts("Sysbench", [f"{label} {speed} MiB/s" for label, speed in zip(("读", "写"), speeds)], width, color)
+            if all(latency is not None for _, latency in results):
+                times = [f"{format_number(latency)} ms" if latency else "低于计时精度" for _, latency in results]
+                field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
+    elif details:
+        field_parts("Sysbench", ["内存测速未取得有效结果"], width, color)
     return parts
 
 
-def describe_environment(profile, width, color):
+def describe_environment(deep, details, width, color):
     system = os.uname()
     distribution = distribution_name()
     kernel = f"{system.sysname} {system.release}"
@@ -738,7 +754,7 @@ def describe_environment(profile, width, color):
     model, topology, cpu_details = cpu_information(system.machine)
     memory = memory_status()
     memory_hints = memory_virtualization()
-    if profile != "deep":
+    if details:
         section("一", "测试环境", color)
         print(styled("  系统状态", BOLD, color))
         if distribution:
@@ -767,6 +783,7 @@ def describe_environment(profile, width, color):
             field("显卡" if index == 0 else "", gpu, width, color)
         field_parts("内存", memory, width, color)
         field_parts("内存线索", memory_hints, width, color)
+    if not deep:
         return []
 
     status = [f"{label} {value}" for label, value in (("运行", uptime), ("负载", load)) if value]
@@ -779,13 +796,29 @@ def describe_environment(profile, width, color):
     if models["显卡"]:
         overview.append(("显卡", models["显卡"][:1]))
     overview.extend((("内存", memory), ("内存线索", memory_hints)))
-    sysbench = sysbench_overview()
+    sysbench = describe_sysbench(details, width, color)
     if sysbench:
         overview.append(("Sysbench", sysbench))
     return overview
 
 
-def preflight(args, target, plan, color, width):
+@contextmanager
+def temporary_screen(enabled):
+    tput = shutil.which("tput") if enabled else None
+    if tput:
+        enter, leave = (optional_output([tput, capability]) for capability in ("smcup", "rmcup"))
+        if enter and leave:
+            try:
+                print(enter, end="", flush=True)
+                yield True
+            finally:
+                print(leave, end="", flush=True)
+            return
+    yield False
+
+
+@contextmanager
+def benchmark_view(args, target, plan, color, width, interactive):
     paths = {name: shutil.which(name) for name in ("fio", "findmnt")}
     missing = [name for name, path in paths.items() if not path]
     if missing:
@@ -804,59 +837,69 @@ def preflight(args, target, plan, color, width):
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
     disk = check_disk_space(target, args.size)
-    free = disk.free
-    mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
-    jobs = len(plan) * args.repeats
-    size = format_size(args.size)
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
-    if args.profile == "deep":
-        print(f"\n准备深测 · {jobs} 项 · {size} 临时文件", flush=True)
-    health = device_health(source)
+    deep = args.profile == "deep"
+    with temporary_screen(deep and interactive) as temporary:
+        if temporary:
+            print(styled("深测前 · 硬件明细", BOLD + CYAN, color), flush=True)
+        elif deep:
+            print(f"\n准备深测 · {len(plan) * args.repeats} 项 · {format_size(args.size)} 临时文件", flush=True)
+        health = device_health(source)
+        if not deep:
+            report_header(width, color)
+        details = not deep or temporary
+        overview = describe_environment(deep, details, width, color)
+        overview.extend(describe_disk(args, source, filesystem, disk, health, version, plan, details, width, color))
+        sys.stdout.flush()
+        yield fio, version, overview, color or temporary
+
+
+def describe_disk(args, source, filesystem, disk, health, version, plan, details, width, color):
+    free = disk.free
+    mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
+    size = format_size(args.size)
     health_fields = health_rows(health, details=args.health)
-    if args.profile != "deep":
-        report_header(width, color)
-    overview = describe_environment(args.profile, width, color)
     percent = 100 * disk.used / disk.total if disk.total else 0
     io_mode = "libaio / Direct I/O"
     sync_mode = "psync / 缓冲写 + fdatasync" if any(case.sync for case in plan) else ""
-    if overview:
-        device = [f"{source} · {filesystem}", *(health[key] for key in ("model", "interface") if health.get(key))]
-        space = [f"总计 {format_size(disk.total)}", f"已用 {format_size(disk.used)} ({percent:.0f}%)",
-                 f"可用 {format_size(free)}"]
-        overview.extend((("磁盘", device), ("磁盘空间", space)))
-        diagnostics = [f"{label} {value}" for label, value in health_fields if label not in ("设备型号", "磁盘接口")]
-        if diagnostics:
-            overview.append(("磁盘健康", diagnostics))
-        config = [mode, size, f"{args.repeats} 轮", version]
+    if details:
+        section("二", "磁盘与空间", color)
+        field("测试设备", f"{source} · {filesystem}", width, color)
+        for label, value in health_fields:
+            field(label, value, width, color)
+        capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
+        if display_width(capacity) <= width - FIELD_WIDTH:
+            field("磁盘空间", capacity, width, color, STORAGE_BADGE)
+        else:
+            field("磁盘空间", f"总 {format_size(disk.total)}", width, color)
+            field("", f"可用 {format_size(free)}", width, color)
+        usage = meter(disk.used, disk.total, min(16, max(4, width - FIELD_WIDTH - 10)), color)
+        field("占用率", f"{usage}  {percent:.0f}%", width, color, "")
+        jobs = len(plan) * args.repeats
+        seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
+        field("测试配置", f"{mode} · {size} · {args.repeats} 轮", width, color)
+        field("测试计划", f"{jobs} 项 · 约 {seconds}s", width, color)
+        field("I/O 引擎", f"{version} · {io_mode}", width, color)
+        if sync_mode:
+            field("同步写项", sync_mode, width, color)
         if args.write_budget is not None:
-            config.append(f"限写 {format_size(args.write_budget)}")
-        engines = [io_mode, f"同步 {sync_mode}"] if sync_mode else [io_mode]
-        overview.extend((("测试配置", config), ("I/O 引擎", engines)))
-        return fio, version, overview
-
-    section("二", "磁盘与空间", color)
-    field("测试设备", f"{source} · {filesystem}", width, color)
-    for label, value in health_fields:
-        field(label, value, width, color)
-    capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
-    if display_width(capacity) <= width - FIELD_WIDTH:
-        field("磁盘空间", capacity, width, color, STORAGE_BADGE)
-    else:
-        field("磁盘空间", f"总 {format_size(disk.total)}", width, color)
-        field("", f"可用 {format_size(free)}", width, color)
-    usage = meter(disk.used, disk.total, min(16, max(4, width - FIELD_WIDTH - 10)), color)
-    field("占用率", f"{usage}  {percent:.0f}%", width, color, "")
-    seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
-    field("测试配置", f"{mode} · {size} · {args.repeats} 轮", width, color)
-    field("测试计划", f"{jobs} 项 · 约 {seconds}s", width, color)
-    field("I/O 引擎", f"{version} · {io_mode}", width, color)
-    if sync_mode:
-        field("同步写项", sync_mode, width, color)
+            field("限写预算", format_size(args.write_budget), width, color)
+    if args.profile != "deep":
+        return []
+    device = [f"{source} · {filesystem}", *(health[key] for key in ("model", "interface") if health.get(key))]
+    space = [f"总计 {format_size(disk.total)}", f"已用 {format_size(disk.used)} ({percent:.0f}%)",
+             f"可用 {format_size(free)}"]
+    overview = [("磁盘", device), ("磁盘空间", space)]
+    diagnostics = [f"{label} {value}" for label, value in health_fields if label not in ("设备型号", "磁盘接口")]
+    if diagnostics:
+        overview.append(("磁盘健康", diagnostics))
+    config = [mode, size, f"{args.repeats} 轮", version]
     if args.write_budget is not None:
-        field("限写预算", format_size(args.write_budget), width, color)
-    sys.stdout.flush()
-    return fio, version, overview
+        config.append(f"限写 {format_size(args.write_budget)}")
+    engines = [io_mode, f"同步 {sync_mode}"] if sync_mode else [io_mode]
+    overview.extend((("测试配置", config), ("I/O 引擎", engines)))
+    return overview
 
 
 def make_metadata(args, version, plan):
@@ -1123,7 +1166,7 @@ def case_options(case, randomness, trace_log):
     return options
 
 
-def benchmark(args, fio, target, plan, color, width):
+def benchmark(args, fio, target, plan, color, width, *, refresh):
     samples, traces = {}, {}
     testing_time = 0.0
     bytes_written = 0
@@ -1138,9 +1181,9 @@ def benchmark(args, fio, target, plan, color, width):
         test_fd = cleanup.enter_context(tempfile.TemporaryFile(dir=target)).fileno()
         if os.fstat(test_fd).st_nlink:
             raise BenchError("测试文件无法在写入前解除目录链接，已取消测速")
-        if color:
+        if refresh:
             print()
-            show_progress(0, total_steps, "准备测试文件", width)
+            show_progress(0, total_steps, "准备测试文件", width, color)
         else:
             print("\n正在初始化测试文件...", flush=True)
         prepare_started = time.monotonic()
@@ -1152,7 +1195,7 @@ def benchmark(args, fio, target, plan, color, width):
             raise BenchError("prepare：预写字节数或测试文件大小不符")
         prepare_time = time.monotonic() - prepare_started
         step = 0
-        if not color:
+        if not refresh:
             print(f"初始化完成。测试进度 · {total_steps} 项", flush=True)
         for repeat in range(1, args.repeats + 1):
             randomness = (["--randrepeat=1", f"--randseed={repeat}"] if args.profile == "compare"
@@ -1162,8 +1205,8 @@ def benchmark(args, fio, target, plan, color, width):
                 label = f"{repeat:02d}-{case.name}"
                 read_only = case.directions == ("read",)
                 title = case.title if case.group == "db" else f"{case.title:<10} {'读取' if read_only else '写入'}"
-                if color:
-                    show_progress(step - 1, total_steps, title, width)
+                if refresh:
+                    show_progress(step - 1, total_steps, title, width, color)
                 else:
                     print(f"  [{step:02d}/{total_steps:02d}]  {title}  …", end=" ", flush=True)
                 step_started = time.monotonic()
@@ -1184,7 +1227,7 @@ def benchmark(args, fio, target, plan, color, width):
                 if trace_log is not None:
                     traces.setdefault(case.name, []).append(read_trace(trace_log, case.directions[0]))
                 testing_time += time.monotonic() - step_started
-                if not color:
+                if not refresh:
                     print("完成", flush=True)
     return samples, traces, bytes_written, prepare_time, testing_time
 
@@ -1493,8 +1536,8 @@ def main():
             print(f"\n错误：{error}", file=sys.stderr)
             return RESELECT_PROFILE
         return
-    color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-             and os.environ.get("TERM", "dumb") != "dumb")
+    interactive = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    color = interactive and not args.no_color and not os.environ.get("NO_COLOR")
     width = max(26, min(92, shutil.get_terminal_size(fallback=(80, 24)).columns))
     if args.diff:
         before, after = (load_report(path) for path in args.diff)
@@ -1509,16 +1552,17 @@ def main():
         return
     plan = build_plan(args)
     baseline = load_report(args.baseline) if args.baseline else None
-    fio, version, overview = preflight(args, target, plan, color, width)
-    if baseline:
-        require_matching_config(baseline[0], make_metadata(args, version, plan))
-    started = time.monotonic()
-    try:
-        samples, traces, written, prepare_time, testing_time = benchmark(args, fio, target, plan, color, width)
-    finally:
-        if color:
-            print("\r\033[2K", end="", flush=True)
-    elapsed = time.monotonic() - started
+    with benchmark_view(args, target, plan, color, width, interactive) as (fio, version, overview, refresh):
+        if baseline:
+            require_matching_config(baseline[0], make_metadata(args, version, plan))
+        started = time.monotonic()
+        try:
+            samples, traces, written, prepare_time, testing_time = benchmark(
+                args, fio, target, plan, color, width, refresh=refresh)
+        finally:
+            if refresh:
+                print("\r\033[2K", end="", flush=True)
+        elapsed = time.monotonic() - started
     summary = summarize(samples)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
     groups = {case.group for case in plan}
