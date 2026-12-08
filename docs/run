@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+{
+    launcher=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/main/run') || exit "$?"
+    exec bash -c "$launcher" fio-launcher "$@"
+}

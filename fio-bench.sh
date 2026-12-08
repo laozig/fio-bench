@@ -38,7 +38,6 @@ DIRECTIONS = (("read", "读取:"), ("write", "写入:"))
 COLORS = ((160, 31), (208, 33), (42, 32))
 CYAN = "\033[36m"
 GREEN = "\033[32m"
-YELLOW = "\033[33m"
 BOLD = "\033[1m"
 MUTED = "\033[90m"
 STORAGE_BADGE = "\033[48;5;250m\033[30m"
@@ -564,12 +563,10 @@ def preflight(args, target, plan, color, width):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     jobs = len(plan) * args.repeats
     seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
-    field("测试计划", f"{jobs} 项 · 约 {seconds}s（不含 fio 启动与预写）", width, color)
+    field("测试计划", f"{jobs} 项 · 约 {seconds}s", width, color)
     if args.write_budget is not None:
-        notice = f"逻辑写入上限 {format_size(args.write_budget)}（含预写，达到配额或时限即结束写入项）。"
-    else:
-        notice = "累计写入量可能远大于测试文件，请避开业务高峰。"
-    print(styled(notice, YELLOW, color), flush=True)
+        field("限写预算", format_size(args.write_budget), width, color)
+    sys.stdout.flush()
     return fio, version
 
 
@@ -868,8 +865,6 @@ def speed_cell(metrics, workload, scale, cell_width, color):
 
 
 def print_details(summary, repeats):
-    if repeats > 1:
-        print("主表为各轮中位数；吞吐范围为各轮最小值–最大值。")
     for workload in WORKLOADS:
         for direction, label in DIRECTIONS:
             metrics = summary.get(workload.job_name(direction))
@@ -898,16 +893,6 @@ def print_report(summary, color, width):
             cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
                      for workload, scale in zip(group, scales))
             print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
-        if color:
-            levels = (pad(f"中≥{medium:,} 高≥{high:,}", cell_width)
-                      for medium, high in (workload.thresholds for workload in group))
-            print(styled(pad("配色门槛", TABLE_LABEL_WIDTH), CYAN, color) + separator.join(levels))
-    if color:
-        legend = " ".join(swatch(f" {label} ", background, color)
-                          for label, (background, _) in zip(("低", "中", "高"), COLORS))
-        field("配色图例", legend, width, color, "")
-        print(styled("门槛：MB/s，不是合格线。", MUTED, color))
-        print(styled("低于中档为低；条长比同列。", MUTED, color))
 
 
 def result_value(summary, key, metric):
@@ -1009,8 +994,8 @@ def print_sustained_speeds(edges, width, color):
     print_speed_pairs(("操作", "开头", "结尾"), rows, width, color)
 
 
-def completion_time(value):
-    return f"约 99% 在 {format_number(value)} ms 内完成" if value is not None else "无有效延迟样本"
+def format_latency(value):
+    return f"{format_number(value)} ms" if value is not None else "无有效样本"
 
 
 def print_database_results(summary, width, color):
@@ -1018,11 +1003,10 @@ def print_database_results(summary, width, color):
     scale = max(result_value(summary, key, "mb_s") or 0 for key, _ in rows)
     room = width - FIELD_WIDTH
     length = min(16, room // 3 + 1)
-    print("  条长按实际速度对比；保存还要看同步等待。")
-    print("  混合访问：每次 4 KiB，约七成读、三成写。")
+    print("  混合读写 · 4 KiB · 70/30")
     for key, label in rows:
         if key == "DB_SYNC":
-            print("\n  保存测试：每写 4 KiB 就要求系统同步一次。")
+            print("\n  同步保存 · 4 KiB")
         speed = result_value(summary, key, "mb_s")
         iops = result_value(summary, key, "iops")
         if speed is None or iops is None:
@@ -1034,8 +1018,8 @@ def print_database_results(summary, width, color):
         parts = [bar_and_rate] if display_width(bar_and_rate) <= room else [bar, rate]
         field_parts(label, [*parts, f"{iops:,.0f} 次/秒"], width, color)
         if key != "DB_SYNC":
-            field_parts("", [completion_time(result_value(summary, key, "p99_ms"))], width, color)
-    field_parts("同步等待", [completion_time(result_value(summary, "DB_SYNC", "sync_p99_ms"))], width, color)
+            field("完成 P99", format_latency(result_value(summary, key, "p99_ms")), width, color)
+    field("同步 P99", format_latency(result_value(summary, "DB_SYNC", "sync_p99_ms")), width, color)
 
 
 def format_written(plan, written):
@@ -1104,7 +1088,6 @@ def print_comparison(changes):
     if not changes["rows"]:
         print("没有共同可比的项目。")
     else:
-        print("  吞吐和 IOPS 越高越好；延迟越低越好。")
         for label, speed, iops, p99, sync in changes["rows"]:
             suffix = "" if sync == "—" else f" · 同步 P99 {sync}"
             print(f"  {label}：吞吐 {speed} · IOPS {iops} · P99 {p99}{suffix}")
