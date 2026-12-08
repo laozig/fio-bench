@@ -74,7 +74,7 @@
         payload=$(curl -q -fsSL "https://raw.githubusercontent.com/laozig/fio-bench/$revision/fio-bench.sh")
     }
 
-    revision='600678f751a52880a32a460603bf4330ef57f66d'
+    revision='3e065d2c965374e0a4a59f771e4c25778f19c30e'
     payload=''
     if [[ $# -eq 0 ]]; then
         if ! { exec {terminal}<>/dev/tty; } 2>/dev/null; then
