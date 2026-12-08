@@ -10,7 +10,7 @@
 curl -fsSL https://github.com/laozig/fio-bench/raw/main/run|bash
 ```
 
-默认快测使用原版红橙绿方块和读写两行主表，P95/P99 保存在 JSON。想在终端查看延迟，在命令末尾把 `|bash` 换成 `|bash -s -- --details`。
+终端报告包含设备概览、编号进度和红橙绿读写表。表下方显示两种队列深度中表现更好的顺序读写成绩，以及 4 KiB/Q1 的 P99 完成延迟；颜色按各项阈值，仅供参考。完整统计写入 JSON；要在终端查看每项延迟，把命令末尾的 `|bash` 换成 `|bash -s -- --details`。
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺依赖时可手动运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，只需要对目标目录有写权限。
 
