@@ -289,7 +289,9 @@ def report_header(width, color):
     print()
     rule(width, color)
     print(styled(pad("FIO 磁盘性能报告", width, center=True).rstrip(), BOLD + CYAN, color))
-    print(pad("github.com/laozig/fio-bench", width, center=True).rstrip())
+    for line in ("https://github.com/laozig/fio-bench",
+                 "bash <(curl -fsSL https://laozig.github.io/fio-bench/run)"):
+        print(pad(line, max(width, display_width(line)), center=True).rstrip())
     for line in (heading,) if display_width(heading) <= width else (label, version):
         print(styled(pad(line, width, center=True).rstrip(), MUTED, color))
     rule(width, color)
