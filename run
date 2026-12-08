@@ -109,7 +109,7 @@
         fi
     }
 
-    revision='421bf2e15ede369cab3655215d0fec0ae5f5be70'
+    revision='f566cdc8f78af491f298971829aeb173727c875e'
     payload=''
     startup='auto'
     if [[ $# -eq 0 ]]; then
