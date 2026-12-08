@@ -24,6 +24,6 @@
         done
         exec {terminal}>&-
     fi
-    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/525c42ed3899132c3b2405f240ca93ca0d0d61bc/fio-bench.sh') || exit "$?"
+    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/901e32e42f5887f4490a8f6e0d3ed92fa61e67b5/fio-bench.sh') || exit "$?"
     exec bash -c "$payload" fio "$@"
 }
