@@ -7,8 +7,10 @@
 在 Linux VPS 上进入要测速的目录，再粘贴这一行。它先下载固定版本，下载成功才执行，并把结果留在当前目录。
 
 ```bash
-curl -fsSL https://github.com/laozig/fio-bench/raw/a82be10/run|bash
+curl -fsSL https://github.com/laozig/fio-bench/raw/main/run|bash
 ```
+
+默认快测使用原版红橙绿方块和读写两行主表，P95/P99 保存在 JSON。想在终端查看延迟，在命令末尾把 `|bash` 换成 `|bash -s -- --details`。
 
 需要 Bash、curl、Python 3.7+、fio（libaio）和 findmnt。Debian/Ubuntu 缺依赖时可手动运行 `sudo apt-get install curl python3 fio util-linux`。测速本身不需要 root，只需要对目标目录有写权限。
 
