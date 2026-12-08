@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 {
     choose_profile() {
-        local terminal=$1 rows columns key arrow index selected=0
+        local terminal=$1 quick_only=$2 rows columns key arrow index selected=0
+        local available='1、2 或 0'
         local active_start='' active_end=''
         local -a keys=(1 2 0) entries=(
             '1) 快测：8 项 · 1 GiB 临时文件 · 约 80 秒'
@@ -12,19 +13,25 @@
         [[ $rows =~ ^[0-9]+$ ]] || rows=0
         [[ $columns =~ ^[0-9]+$ ]] || columns=0
         printf '%s\n' '请选择测速档位（只测系统根文件系统 /）：' >&"$terminal"
+        if (( columns > 0 && columns < 68 )); then
+            entries=('1) 快测：8 项' '2) 深测：22 项' '0) 退出')
+        fi
+        if (( quick_only )); then
+            printf '%s\n' '深测空间不足，请选择快测或退出。' >&"$terminal"
+            keys=(1 0)
+            entries=("${entries[0]}" "${entries[2]}")
+            available='1 或 0'
+        fi
         if [[ ${TERM:-} == dumb ]] || (( (rows > 0 && rows < 4) || (columns > 0 && columns < 20) )); then
             printf '  %s\n' "${entries[@]}" >&"$terminal"
             while :; do
-                printf '请输入 1、2 或 0：' >&"$terminal"
+                printf '请输入 %s：' "$available" >&"$terminal"
                 IFS= read -r -u "$terminal" choice || return 1
-                case "$choice" in
-                    1|2|0) return 0 ;;
-                    *) printf '%s\n' '无效选项，请重新选择。' >&"$terminal" ;;
-                esac
+                for key in "${keys[@]}"; do
+                    [[ $choice != "$key" ]] || return 0
+                done
+                printf '%s\n' '无效选项，请重新选择。' >&"$terminal"
             done
-        fi
-        if (( columns < 68 )); then
-            entries=('1) 快测：8 项' '2) 深测：22 项' '0) 退出')
         fi
         if [[ -z ${NO_COLOR:-} ]]; then
             active_start=$'\033[7m'
@@ -48,29 +55,51 @@
                         '[B'|'OB') selected=$(( (selected + 1) % ${#entries[@]} )) ;;
                     esac
                     ;;
-                1) selected=0 ;;
-                2) selected=1 ;;
-                0) selected=2 ;;
                 ''|$'\r') choice=${keys[selected]}; return 0 ;;
                 $'\004') return 1 ;;
+                *)
+                    for index in "${!keys[@]}"; do
+                        if [[ $key == "${keys[index]}" ]]; then
+                            selected=$index
+                            break
+                        fi
+                    done
+                    ;;
             esac
             printf '\033[%dA' "${#entries[@]}" >&"$terminal"
         done
     }
 
+    fetch_payload() {
+        payload=$(curl -q -fsSL "https://raw.githubusercontent.com/laozig/fio-bench/$revision/fio-bench.sh")
+    }
+
+    revision='600678f751a52880a32a460603bf4330ef57f66d'
+    payload=''
     if [[ $# -eq 0 ]]; then
         if ! { exec {terminal}<>/dev/tty; } 2>/dev/null; then
             printf '%s\n' '无法读取交互终端；自动化运行请显式指定 --profile。' >&2
             exit 1
         fi
-        choose_profile "$terminal" || exit 0
+        quick_only=0
+        while :; do
+            choose_profile "$terminal" "$quick_only" || exit 0
+            case "$choice" in
+                1) set -- --profile quick ;;
+                2) set -- --profile deep ;;
+                0) exit 0 ;;
+            esac
+            [[ -n $payload ]] || fetch_payload || exit "$?"
+            if bash -c "$payload" fio "$@" --check-space; then
+                break
+            else
+                status=$?
+            fi
+            [[ $status == 75 && $choice == 2 ]] || exit "$status"
+            quick_only=1
+        done
         exec {terminal}>&-
-        case "$choice" in
-            1) set -- --profile quick ;;
-            2) set -- --profile deep ;;
-            0) exit 0 ;;
-        esac
     fi
-    payload=$(curl -q -fsSL 'https://raw.githubusercontent.com/laozig/fio-bench/c683914859fd65661f7f8aea78279cbe6dc39990/fio-bench.sh') || exit "$?"
-    exec bash -c "$payload" fio "$@"
+    [[ -n $payload ]] || fetch_payload || exit "$?"
+    FIO_BENCH_REVISION=$revision exec bash -c "$payload" fio "$@"
 }
