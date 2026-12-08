@@ -33,8 +33,13 @@ CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BOLD = "\033[1m"
+MUTED = "\033[90m"
+SUMMARY_BADGE = "\033[48;5;23m\033[97m"
+STORAGE_BADGE = "\033[48;5;250m\033[30m"
 RESET = "\033[0m"
 ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
+FIELD_WIDTH = 12
+TABLE_LABEL_WIDTH = 9
 
 
 @dataclass(frozen=True)
@@ -160,34 +165,45 @@ def pad(text, width, center=False):
 def table_layout(columns):
     cell_width = 20 if columns >= 92 else 17
     groups = 4 if columns >= 80 else 2 if columns >= 44 else 1
-    return (6,) + (cell_width,) * groups
+    return cell_width, groups
 
 
-def panel_width(widths):
-    return sum(widths) + len(widths) + 1
+def rule(width, color):
+    print(styled("─" * width, MUTED, color))
 
 
-def panel_title(title, width, color):
-    caption = f" {title} "
-    tail = "─" * (width - 3 - display_width(caption)) + "╮"
-    print(styled("╭─", CYAN, color) + styled(caption, BOLD, color) + styled(tail, CYAN, color))
+def report_header(width, color):
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    print()
+    rule(width, color)
+    print(styled(pad("FIO 磁盘性能报告", width, center=True).rstrip(), BOLD + CYAN, color))
+    print(pad("github.com/laozig/fio-bench", width, center=True).rstrip())
+    print(styled(pad(stamp, width, center=True).rstrip(), MUTED, color))
+    rule(width, color)
 
 
-def panel_row(cells, color):
-    edge = styled("│", CYAN, color)
-    print(edge + edge.join(cells) + edge)
+def section(number, title, color):
+    print(f"\n{styled(f'{number}、{title}', BOLD + CYAN, color)}")
 
 
-def panel_rule(widths, left, joint, right, color):
-    print(styled(left + joint.join("─" * width for width in widths) + right, CYAN, color))
+def field(label, value, width, color, accent=GREEN):
+    name = pad(f"{label}：" if label else "", FIELD_WIDTH)
+    text = pad(value, width - FIELD_WIDTH).rstrip()
+    print(styled(name, CYAN, color) + styled(text, accent, color and bool(accent)))
 
 
-def panel_text(text, width, color):
-    panel_row((f" {pad(text, width - 4)} ",), color)
+def meter(value, total, length, color):
+    filled = min(length, max(0, round(length * value / total))) if total else 0
+    remaining = length - filled
+    if not color:
+        return "[" + "#" * filled + "." * remaining + "]"
+    return styled(" " * filled, "\033[48;5;37m", True) + styled(" " * remaining, "\033[48;5;238m", True)
 
 
-def panel_bottom(width, color):
-    panel_rule((width - 2,), "╰", "", "╯", color)
+def show_progress(completed, total, title, width):
+    prefix = meter(completed, total, min(16, max(6, width - 28)), True)
+    status = f"{prefix}  {completed:02d}/{total:02d}  {title}"
+    print("\r\033[2K" + pad(status, width - 1).rstrip(), end="", flush=True)
 
 
 def preflight(args, color, width):
@@ -209,23 +225,37 @@ def preflight(args, color, width):
         source, filesystem, mountpoint = (mount[key] for key in ("source", "fstype", "target"))
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
-    free = shutil.disk_usage(target).free
+    disk = shutil.disk_usage(target)
+    free = disk.free
     required = args.size + max(128 * MIB, args.size // 10)
     if free < required:
         raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
     mode = "快测 QUICK" if args.profile == "quick" else "复测 COMPARE"
-    print()
-    panel_title("FIO · 测试概览", width, color)
-    panel_text(f"模式  {mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
-    panel_text(f"设备  {source} · {filesystem} · 可用 {format_size(free)}", width, color)
-    panel_text(f"目录  {target}（挂载点 {mountpoint}）", width, color)
-    panel_text(f"引擎  {version} · libaio / Direct I/O", width, color)
-    panel_bottom(width, color)
+    system = os.uname()
+    report_header(width, color)
+    section("一", "测试环境", color)
+    field("系统内核", f"{system.sysname} {system.release} · {system.machine}", width, color)
+    field("测试配置", f"{mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
+    field("I/O 引擎", f"{version} · libaio / Direct I/O", width, color)
+    section("二", "磁盘与挂载", color)
+    field("测试设备", f"{source} · {filesystem}", width, color)
+    field("测试目录", str(target), width, color)
+    field("挂载点", str(mountpoint), width, color)
+    capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
+    if display_width(capacity) <= width - FIELD_WIDTH:
+        field("磁盘空间", capacity, width, color, STORAGE_BADGE)
+    else:
+        field("磁盘空间", f"总 {format_size(disk.total)}", width, color)
+        field("", f"可用 {format_size(free)}", width, color)
+    percent = 100 * disk.used / disk.total if disk.total else 0
+    usage = meter(disk.used, disk.total, min(16, max(4, width - FIELD_WIDTH - 10)), color)
+    field("占用率", f"{usage}  {percent:.0f}%", width, color, "")
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     seconds = (args.runtime + args.ramp) * len(WORKLOADS) * len(DIRECTIONS) * args.repeats
-    print(f"每项预热 {args.ramp} 秒、统计 {args.runtime} 秒；共 {args.repeats} 轮，约 {seconds} 秒（另计预写）。")
-    print("写入量可超过文件大小，建议避开业务高峰。", flush=True)
+    field("测试计划", f"每项 {args.ramp}s 预热 + {args.runtime}s 统计 · 约 {seconds}s（另计预写）", width, color)
+    notice = pad("提示：累计写入量可能大于测试文件，请避开业务高峰。", width).rstrip()
+    print(styled(notice, YELLOW, color), flush=True)
     return fio, version, target, mount
 
 
@@ -326,12 +356,17 @@ def read_metrics(job, direction, label):
         raise BenchError(f"{label}：缺少或无法读取 {direction} 统计：{error}") from error
 
 
-def benchmark(args, fio, target, archive, color):
+def benchmark(args, fio, target, archive, color, width):
     samples = {workload.job_name(direction): []
                for workload in WORKLOADS for direction, _ in DIRECTIONS}
+    total_steps = args.repeats * len(WORKLOADS) * len(DIRECTIONS)
     with tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=target) as directory:
         work = Path(directory)
-        print(f"\n{styled('正在初始化测试文件...', YELLOW, color)}", flush=True)
+        if color:
+            print()
+            show_progress(0, total_steps, "准备测试文件", width)
+        else:
+            print("\n正在初始化测试文件...", flush=True)
         prepared = run_job(fio, work, archive, args.size, "prepare", "prepare",
                            ["--rw=write", f"--bs={MIB}", "--iodepth=8", "--end_fsync=1"])
         try:
@@ -339,11 +374,9 @@ def benchmark(args, fio, target, archive, color):
                 raise ValueError("未写满测试文件")
         except (KeyError, TypeError, ValueError) as error:
             raise BenchError(f"prepare：{error}") from error
-        print(styled("初始化完成！", GREEN, color), flush=True)
-        job_count = len(WORKLOADS) * len(DIRECTIONS)
-        total_steps = args.repeats * job_count
         step = 0
-        print(f"\n{styled('测试进度', BOLD, color)} · {total_steps} 项", flush=True)
+        if not color:
+            print(f"初始化完成。测试进度 · {total_steps} 项", flush=True)
         for repeat in range(1, args.repeats + 1):
             randomness = (["--randrepeat=1", f"--randseed={repeat}"] if args.profile == "compare"
                           else ["--randrepeat=0"])
@@ -357,11 +390,15 @@ def benchmark(args, fio, target, archive, color):
                                f"--runtime={args.runtime}s", f"--ramp_time={args.ramp}s", "--time_based",
                                "--group_reporting", "--norandommap", "--allow_file_create=0",
                                "--clat_percentiles=1", "--percentile_list=95:99", *randomness]
-                    badge = styled(f"[{step:02d}/{total_steps:02d}]", CYAN, color)
-                    print(f"  {badge}  {workload.title:<10} {direction_label.rstrip(':')}  …", end=" ", flush=True)
+                    title = f"{workload.title:<10} {direction_label.rstrip(':')}"
+                    if color:
+                        show_progress(step - 1, total_steps, title, width)
+                    else:
+                        print(f"  [{step:02d}/{total_steps:02d}]  {title}  …", end=" ", flush=True)
                     job = run_job(fio, work, archive, args.size, name, label, options)
                     samples[name].append(read_metrics(job, direction, label))
-                    print(styled("完成", GREEN, color), flush=True)
+                    if not color:
+                        print("完成", flush=True)
     return samples
 
 
@@ -396,20 +433,21 @@ def swatch(text, background, color):
     return styled(text, f"\033[48;5;{background}m\033[38;5;255m", color)
 
 
-def speed_cell(metrics, workload, color, cell_width):
+def speed_cell(metrics, workload, scale, cell_width, color):
     speed = metrics["mb_s"]["median"]
-    speed_width = 9 if cell_width == 17 else 10
-    iops_width = cell_width - speed_width - 3
+    speed_width = cell_width - 6
+    iops = format_iops(metrics["iops"]["median"])
+    text = pad(format_speed(speed, speed_width), speed_width) + pad(iops.rjust(5), 5) + " "
+    if not color:
+        return text
     low, high = workload.thresholds
     background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
-    speed_block = f" {pad(format_speed(speed, speed_width), speed_width)} "
-    iops = f"{format_iops(metrics['iops']['median']):>{iops_width}}"
-    iops_color = f"\033[{foreground}m"
-    return swatch(speed_block, background, color) + styled(iops, iops_color, color) + " "
+    fill = max(1, round((cell_width - 1) * speed / scale)) if speed and scale else 0
+    return swatch(text[:fill], background, color) + styled(text[fill:], f"\033[{foreground}m", color)
 
 
 def print_details(summary, repeats, color):
-    print(f"\n{styled('详细统计：', CYAN, color)}P95/P99 完成延迟（ms）")
+    section("附", "详细统计（P95 / P99 完成延迟，ms）", color)
     if repeats > 1:
         print("主表为各轮中位数；吞吐范围为各轮最小值–最大值。")
     for workload in WORKLOADS:
@@ -424,52 +462,54 @@ def print_details(summary, repeats, color):
             print(line)
 
 
-def print_highlights(summary, width, color):
-    sequential = [workload for workload in WORKLOADS if not workload.random]
-    best_rates = []
-    tail_latencies = []
-    for direction, _ in DIRECTIONS:
-        best = max(sequential, key=lambda workload: summary[workload.job_name(direction)]["mb_s"]["median"])
-        speed = summary[best.job_name(direction)]["mb_s"]["median"]
-        best_rates.append(f"{format_speed(speed, 10)} (Q{best.depth})")
-        tail_latencies.append(f"{summary['R1_' + direction.upper()]['p99_ms']['median']:.3g} ms")
-    if width >= 60:
-        rate_label = styled("最佳顺序", BOLD, color)
-        latency_label = styled("4K Q1 P99", BOLD, color)
-        panel_text(f"{rate_label}   读 {best_rates[0]}   ·   写 {best_rates[1]}", width, color)
-        panel_text(f"{latency_label}  读 {tail_latencies[0]}   ·   写 {tail_latencies[1]}", width, color)
+def highlight_pair(label, values, width, color):
+    left, right = values
+    if display_width(f"读  {left}    写  {right}") <= width - FIELD_WIDTH:
+        read_badge = styled(f" {left} ", SUMMARY_BADGE, color)
+        write_badge = styled(f" {right} ", SUMMARY_BADGE, color)
+        field(label, f"读{read_badge}  写{write_badge}", width, color, "")
     else:
-        for index, label in enumerate(("读", "写")):
-            panel_text(f"顺序{label}  {best_rates[index]}", width, color)
-        for index, label in enumerate(("读", "写")):
-            panel_text(f"Q1 P99 {label}  {tail_latencies[index]}", width, color)
-    labels = ("较低", "中等", "较高") if width >= 44 else ("低", "中", "高")
-    legend = " ".join(swatch(f" {label} ", background, True) if color else f"[{label}]"
-                      for label, (background, _) in zip(labels, COLORS))
-    note = "  各项独立阈值" if width >= 60 else ""
-    panel_text(f"图例  {legend}{note}", width, color)
+        field(label, f"读 {left}", width, color)
+        field("", f"写 {right}", width, color)
 
 
-def print_table(summary, args, color, widths):
-    label_width, cell_width = widths[0], widths[1]
-    group_size = len(widths) - 1
-    width = panel_width(widths)
-    print()
-    panel_title("FIO 硬盘测速结果", width, color)
+def print_highlights(summary, width, color):
+    section("四", "性能一览", color)
+    for random_io, metric, title in ((False, "mb_s", "最佳顺序"), (True, "iops", "最佳随机")):
+        choices = [workload for workload in WORKLOADS if workload.random == random_io]
+        values = []
+        for direction, _ in DIRECTIONS:
+            best = max(choices, key=lambda workload: summary[workload.job_name(direction)][metric]["median"])
+            value = summary[best.job_name(direction)][metric]["median"]
+            result = f"{format_iops(value)} IOPS" if random_io else format_speed(value, 10)
+            values.append(f"{result} Q{best.depth}")
+        highlight_pair(title, values, width, color)
+    q1 = WORKLOADS[0]
+    latencies = [f"{summary[q1.job_name(direction)]['p99_ms']['median']:.3g} ms" for direction, _ in DIRECTIONS]
+    highlight_pair("4K Q1 P99", latencies, width, color)
+
+
+def print_report(summary, args, color, width):
+    cell_width, group_size = table_layout(width)
+    separator = styled("│", CYAN, color)
+    section("三", "FIO 读写测评", color)
     for start in range(0, len(WORKLOADS), group_size):
         group = WORKLOADS[start:start + group_size]
-        headings = [styled(pad(workload.title, cell_width, center=True), BOLD, color) for workload in group]
-        panel_row([pad("项目", label_width, center=True), *headings], color)
-        panel_row([" " * label_width] + [pad("速率 / IOPS", cell_width, center=True)] * group_size, color)
-        panel_rule(widths, "├", "┼", "┤", color)
+        scales = [max(summary[workload.job_name(direction)]["mb_s"]["median"] for direction, _ in DIRECTIONS)
+                  for workload in group]
+        headings = [f"{pad(workload.title, cell_width - 6)}{'IOPS':>5} " for workload in group]
+        heading = pad("FIO 测试", TABLE_LABEL_WIDTH) + "│".join(headings)
+        print(styled(heading, BOLD + CYAN, color))
         for direction, label in DIRECTIONS:
-            cells = [speed_cell(summary[workload.job_name(direction)], workload, color, cell_width)
-                     for workload in group]
-            panel_row([pad(label.rstrip(":"), label_width, center=True), *cells], color)
-        joint = "┴" if start + group_size == len(WORKLOADS) else "┼"
-        panel_rule(widths, "├", joint, "┤", color)
+            cells = (speed_cell(summary[workload.job_name(direction)], workload, scale, cell_width, color)
+                     for workload, scale in zip(group, scales))
+            print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
+    if color:
+        legend = " ".join(swatch(f" {label} ", background, color)
+                          for label, (background, _) in zip(("低", "中", "高"), COLORS))
+        field("配色图例", legend, width, color, "")
+        print(styled("条长比较同列读写，配色按各项目阈值。", MUTED, color))
     print_highlights(summary, width, color)
-    panel_bottom(width, color)
     if args.details or args.repeats > 1:
         print_details(summary, args.repeats, color)
 
@@ -478,19 +518,23 @@ def main():
     args = parse_args()
     color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
              and os.environ.get("TERM", "dumb") != "dumb")
-    columns = shutil.get_terminal_size(fallback=(80, 24)).columns
-    widths = table_layout(columns)
-    fio, version, target, mount = preflight(args, color, panel_width(widths))
+    width = max(26, min(92, shutil.get_terminal_size(fallback=(80, 24)).columns))
+    fio, version, target, mount = preflight(args, color, width)
     archive = archive_results(args, version, target, mount)
     try:
         started = time.monotonic()
-        samples = benchmark(args, fio, target, archive, color)
+        try:
+            samples = benchmark(args, fio, target, archive, color, width)
+        finally:
+            if color:
+                print("\r\033[2K", end="", flush=True)
         elapsed = time.monotonic() - started
         summary = summarize(samples)
         if archive is not None:
             write_json(archive / "summary.json", {"summary": summary, "samples": samples})
-        print_table(summary, args, color, widths)
-        print(f"\n{styled('FIO 硬盘测试完成！', GREEN, color)} 用时 {elapsed:.1f} 秒（含预写）")
+        print_report(summary, args, color, width)
+        rule(width, color)
+        print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(samples) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
         if archive is not None:
             print(f"JSON 报告：{archive}")
     except (BenchError, OSError, Interrupted) as error:
