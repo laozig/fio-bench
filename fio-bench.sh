@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -31,7 +32,9 @@ COLORS = ((160, 31), (208, 33), (42, 32))
 CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+BOLD = "\033[1m"
 RESET = "\033[0m"
+ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
 
 
 @dataclass(frozen=True)
@@ -132,17 +135,62 @@ def styled(text, code, color):
 
 
 def display_width(text):
-    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+               for char in ANSI_COLOR.sub("", text) if not unicodedata.combining(char))
 
 
-def print_banner(title, color):
-    width = min(60, shutil.get_terminal_size(fallback=(80, 24)).columns)
-    border = styled("=" * width, CYAN, color)
-    padding = " " * max(0, (width - display_width(title)) // 2)
-    print(f"\n{border}\n{styled(padding + title, CYAN, color)}\n{border}")
+def pad(text, width, center=False):
+    gap = width - display_width(text)
+    if gap < 0:
+        plain = ANSI_COLOR.sub("", text)
+        end = 0
+        remaining = width - 1
+        for char in plain:
+            size = display_width(char)
+            if size > remaining:
+                break
+            remaining -= size
+            end += 1
+        text = plain[:end] + "…"
+        gap = remaining
+    left = gap // 2 if center else 0
+    return " " * left + text + " " * (gap - left)
 
 
-def preflight(args, color):
+def table_layout(columns):
+    cell_width = 20 if columns >= 92 else 17
+    groups = 4 if columns >= 80 else 2 if columns >= 44 else 1
+    return (6,) + (cell_width,) * groups
+
+
+def panel_width(widths):
+    return sum(widths) + len(widths) + 1
+
+
+def panel_title(title, width, color):
+    caption = f" {title} "
+    tail = "─" * (width - 3 - display_width(caption)) + "╮"
+    print(styled("╭─", CYAN, color) + styled(caption, BOLD, color) + styled(tail, CYAN, color))
+
+
+def panel_row(cells, color):
+    edge = styled("│", CYAN, color)
+    print(edge + edge.join(cells) + edge)
+
+
+def panel_rule(widths, left, joint, right, color):
+    print(styled(left + joint.join("─" * width for width in widths) + right, CYAN, color))
+
+
+def panel_text(text, width, color):
+    panel_row((f" {pad(text, width - 4)} ",), color)
+
+
+def panel_bottom(width, color):
+    panel_rule((width - 2,), "╰", "", "╯", color)
+
+
+def preflight(args, color, width):
     paths = {name: shutil.which(name) for name in ("fio", "findmnt")}
     missing = [name for name, path in paths.items() if not path]
     if missing:
@@ -165,11 +213,14 @@ def preflight(args, color):
     required = args.size + max(128 * MIB, args.size // 10)
     if free < required:
         raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
-    print_banner("VPS FIO 硬盘性能测试", color)
-    print(f"\n{styled('硬盘信息：', YELLOW, color)}")
-    print(f"设备：{source}（{filesystem}）；挂载点：{mountpoint}")
-    print(f"目录：{target}；可用：{format_size(free)}")
-    print(f"\n测试文件：{format_size(args.size)}；{args.profile} / {version} / libaio / Direct I/O")
+    mode = "快测 QUICK" if args.profile == "quick" else "复测 COMPARE"
+    print()
+    panel_title("FIO · 测试概览", width, color)
+    panel_text(f"模式  {mode} · {format_size(args.size)} · {args.repeats} 轮", width, color)
+    panel_text(f"设备  {source} · {filesystem} · 可用 {format_size(free)}", width, color)
+    panel_text(f"目录  {target}（挂载点 {mountpoint}）", width, color)
+    panel_text(f"引擎  {version} · libaio / Direct I/O", width, color)
+    panel_bottom(width, color)
     if filesystem in ("tmpfs", "ramfs", "devtmpfs"):
         print("警告：目标是内存文件系统，结果不代表磁盘速度。", file=sys.stderr)
     seconds = (args.runtime + args.ramp) * len(WORKLOADS) * len(DIRECTIONS) * args.repeats
@@ -289,13 +340,16 @@ def benchmark(args, fio, target, archive, color):
         except (KeyError, TypeError, ValueError) as error:
             raise BenchError(f"prepare：{error}") from error
         print(styled("初始化完成！", GREEN, color), flush=True)
-        print(f"\n{styled('开始硬盘读写测试...', CYAN, color)}\n", flush=True)
+        job_count = len(WORKLOADS) * len(DIRECTIONS)
+        total_steps = args.repeats * job_count
+        step = 0
+        print(f"\n{styled('测试进度', BOLD, color)} · {total_steps} 项", flush=True)
         for repeat in range(1, args.repeats + 1):
             randomness = (["--randrepeat=1", f"--randseed={repeat}"] if args.profile == "compare"
                           else ["--randrepeat=0"])
-            prefix = f"[{repeat}/{args.repeats}] " if args.repeats > 1 else ""
             for workload in WORKLOADS:
                 for direction, direction_label in DIRECTIONS:
+                    step += 1
                     name = workload.job_name(direction)
                     label = f"{repeat:02d}-{name}"
                     pattern = f"rand{direction}" if workload.random else direction
@@ -303,8 +357,8 @@ def benchmark(args, fio, target, archive, color):
                                f"--runtime={args.runtime}s", f"--ramp_time={args.ramp}s", "--time_based",
                                "--group_reporting", "--norandommap", "--allow_file_create=0",
                                "--clat_percentiles=1", "--percentile_list=95:99", *randomness]
-                    progress = f"{prefix}正在测试 {workload.title} {direction_label.rstrip(':')} ..."
-                    print(styled(progress, YELLOW, color), end=" ", flush=True)
+                    badge = styled(f"[{step:02d}/{total_steps:02d}]", CYAN, color)
+                    print(f"  {badge}  {workload.title:<10} {direction_label.rstrip(':')}  …", end=" ", flush=True)
                     job = run_job(fio, work, archive, args.size, name, label, options)
                     samples[name].append(read_metrics(job, direction, label))
                     print(styled("完成", GREEN, color), flush=True)
@@ -330,25 +384,28 @@ def format_iops(value):
     return f"{value / factor:.{precision}f}{unit}"
 
 
-def speed_cell(metrics, workload, color, compact):
-    speed = metrics["mb_s"]["median"]
+def format_speed(speed, width):
     precision = 2 if speed < 10 else 1 if speed < 100 else 0
-    width = 9 if compact else 10
     speed_text = f"{speed:.{precision}f}MB/s"
     if len(speed_text) > width:
         speed_text = f"{speed / 1000:.0f}GB/s"
-    speed_block = f" {speed_text:<{width}} "
-    iops = f"{format_iops(metrics['iops']['median']):>5}"
-    if color:
-        low, high = workload.thresholds
-        background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
-        speed_block = f"\033[48;5;{background}m\033[38;5;255m{speed_block}{RESET}"
-        iops = f"\033[{foreground}m{iops}{RESET}"
-    return f"{speed_block}{iops}||" if compact else f" {speed_block}{iops} ||"
+    return speed_text
 
 
-def print_row(label, cells):
-    print(label + " " * (8 - display_width(label)) + "".join(cells))
+def swatch(text, background, color):
+    return styled(text, f"\033[48;5;{background}m\033[38;5;255m", color)
+
+
+def speed_cell(metrics, workload, color, cell_width):
+    speed = metrics["mb_s"]["median"]
+    speed_width = 9 if cell_width == 17 else 10
+    iops_width = cell_width - speed_width - 3
+    low, high = workload.thresholds
+    background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
+    speed_block = f" {pad(format_speed(speed, speed_width), speed_width)} "
+    iops = f"{format_iops(metrics['iops']['median']):>{iops_width}}"
+    iops_color = f"\033[{foreground}m"
+    return swatch(speed_block, background, color) + styled(iops, iops_color, color) + " "
 
 
 def print_details(summary, repeats, color):
@@ -367,40 +424,75 @@ def print_details(summary, repeats, color):
             print(line)
 
 
-def print_table(summary, args, color):
-    columns = shutil.get_terminal_size(fallback=(80, 24)).columns
-    compact = columns < 92
-    cell_width = 18 if compact else 21
-    group_size = 4 if columns >= 8 + 4 * cell_width else 2 if columns >= 8 + 2 * cell_width else 1
-    print_banner("FIO 硬盘测速结果", color)
+def print_highlights(summary, width, color):
+    sequential = [workload for workload in WORKLOADS if not workload.random]
+    best_rates = []
+    tail_latencies = []
+    for direction, _ in DIRECTIONS:
+        best = max(sequential, key=lambda workload: summary[workload.job_name(direction)]["mb_s"]["median"])
+        speed = summary[best.job_name(direction)]["mb_s"]["median"]
+        best_rates.append(f"{format_speed(speed, 10)} (Q{best.depth})")
+        tail_latencies.append(f"{summary['R1_' + direction.upper()]['p99_ms']['median']:.3g} ms")
+    if width >= 60:
+        rate_label = styled("最佳顺序", BOLD, color)
+        latency_label = styled("4K Q1 P99", BOLD, color)
+        panel_text(f"{rate_label}   读 {best_rates[0]}   ·   写 {best_rates[1]}", width, color)
+        panel_text(f"{latency_label}  读 {tail_latencies[0]}   ·   写 {tail_latencies[1]}", width, color)
+    else:
+        for index, label in enumerate(("读", "写")):
+            panel_text(f"顺序{label}  {best_rates[index]}", width, color)
+        for index, label in enumerate(("读", "写")):
+            panel_text(f"Q1 P99 {label}  {tail_latencies[index]}", width, color)
+    labels = ("较低", "中等", "较高") if width >= 44 else ("低", "中", "高")
+    legend = " ".join(swatch(f" {label} ", background, True) if color else f"[{label}]"
+                      for label, (background, _) in zip(labels, COLORS))
+    note = "  各项独立阈值" if width >= 60 else ""
+    panel_text(f"图例  {legend}{note}", width, color)
+
+
+def print_table(summary, args, color, widths):
+    label_width, cell_width = widths[0], widths[1]
+    group_size = len(widths) - 1
+    width = panel_width(widths)
+    print()
+    panel_title("FIO 硬盘测速结果", width, color)
     for start in range(0, len(WORKLOADS), group_size):
         group = WORKLOADS[start:start + group_size]
-        print()
-        if compact:
-            print_row("Fio测试:", (f" {workload.title:<10}{'IOPS':>5}||" for workload in group))
-        else:
-            print_row("Fio测试:", (f" {workload.title:<11} {'IOPS':>5} ||" for workload in group))
+        headings = [styled(pad(workload.title, cell_width, center=True), BOLD, color) for workload in group]
+        panel_row([pad("项目", label_width, center=True), *headings], color)
+        panel_row([" " * label_width] + [pad("速率 / IOPS", cell_width, center=True)] * group_size, color)
+        panel_rule(widths, "├", "┼", "┤", color)
         for direction, label in DIRECTIONS:
-            cells = (speed_cell(summary[workload.job_name(direction)], workload, color, compact)
-                     for workload in group)
-            print_row(label, cells)
+            cells = [speed_cell(summary[workload.job_name(direction)], workload, color, cell_width)
+                     for workload in group]
+            panel_row([pad(label.rstrip(":"), label_width, center=True), *cells], color)
+        joint = "┴" if start + group_size == len(WORKLOADS) else "┼"
+        panel_rule(widths, "├", joint, "┤", color)
+    print_highlights(summary, width, color)
+    panel_bottom(width, color)
     if args.details or args.repeats > 1:
         print_details(summary, args.repeats, color)
-    print(f"\n{styled('FIO 硬盘测试完成！', GREEN, color)}")
 
 
 def main():
     args = parse_args()
     color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
              and os.environ.get("TERM", "dumb") != "dumb")
-    fio, version, target, mount = preflight(args, color)
+    columns = shutil.get_terminal_size(fallback=(80, 24)).columns
+    widths = table_layout(columns)
+    fio, version, target, mount = preflight(args, color, panel_width(widths))
     archive = archive_results(args, version, target, mount)
     try:
+        started = time.monotonic()
         samples = benchmark(args, fio, target, archive, color)
+        elapsed = time.monotonic() - started
         summary = summarize(samples)
         if archive is not None:
             write_json(archive / "summary.json", {"summary": summary, "samples": samples})
-        print_table(summary, args, color)
+        print_table(summary, args, color, widths)
+        print(f"\n{styled('FIO 硬盘测试完成！', GREEN, color)} 用时 {elapsed:.1f} 秒（含预写）")
+        if archive is not None:
+            print(f"JSON 报告：{archive}")
     except (BenchError, OSError, Interrupted) as error:
         if archive is not None:
             with suppress(OSError):
