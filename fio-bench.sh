@@ -28,6 +28,7 @@ from pathlib import Path
 
 MIB = 1024 ** 2
 GIB = 1024 * MIB
+RESELECT_PROFILE = 75
 PRESETS = {"quick": (GIB, 10, 0), "compare": (4 * GIB, 30, 5),
            "sweep": (GIB, 5, 0), "sustained": (4 * GIB, 60, 0),
            "db": (GIB, 15, 2), "deep": (2 * GIB, 10, 0)}
@@ -98,6 +99,12 @@ class BenchError(Exception):
     pass
 
 
+class InsufficientSpace(BenchError):
+    def __init__(self, target, free, required):
+        super().__init__(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
+        self.free = free
+
+
 class Interrupted(Exception):
     def __init__(self, signum):
         super().__init__(f"测试中断（{signal.Signals(signum).name}）。")
@@ -140,6 +147,7 @@ def parse_args():
     parser.add_argument("--baseline", type=Path, metavar="REPORT", help="与旧的归档目录或 summary.json 对比")
     parser.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
     parser.add_argument("--no-color", action="store_true", help="禁用颜色（重定向时自动禁用）")
+    parser.add_argument("--check-space", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(sys.argv[2:])
     args.runtime_override, args.ramp_override = args.runtime, args.ramp
     size, runtime, ramp = PRESETS[args.profile]
@@ -212,6 +220,18 @@ def format_size(size):
     return f"{size} B"
 
 
+def required_space(size):
+    return size + max(128 * MIB, size // 10)
+
+
+def check_disk_space(target, size):
+    disk = shutil.disk_usage(target)
+    required = required_space(size)
+    if disk.free < required:
+        raise InsufficientSpace(target, disk.free, required)
+    return disk
+
+
 def capture(command, timeout=None):
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, errors="replace", check=False, timeout=timeout)
@@ -263,11 +283,15 @@ def report_header(width, color):
     label = f"{stamp} 北京时间"
     if display_width(label) > width:
         label = f"{stamp} UTC+8"
+    revision = os.environ.get("FIO_BENCH_REVISION", "")
+    version = f"版本 {revision[:7]}" if re.fullmatch(r"[0-9a-f]{40}", revision) else "本地脚本"
+    heading = f"{label} · {version}"
     print()
     rule(width, color)
     print(styled(pad("FIO 磁盘性能报告", width, center=True).rstrip(), BOLD + CYAN, color))
     print(pad("github.com/laozig/fio-bench", width, center=True).rstrip())
-    print(styled(pad(label, width, center=True).rstrip(), MUTED, color))
+    for line in (heading,) if display_width(heading) <= width else (label, version):
+        print(styled(pad(line, width, center=True).rstrip(), MUTED, color))
     rule(width, color)
 
 
@@ -558,11 +582,8 @@ def preflight(args, target, plan, color, width):
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
     warn_legacy_test_files(target)
-    disk = shutil.disk_usage(target)
+    disk = check_disk_space(target, args.size)
     free = disk.free
-    required = args.size + max(128 * MIB, args.size // 10)
-    if free < required:
-        raise BenchError(f"{target} 可用 {format_size(free)}，需要 {format_size(required)}（含安全余量）")
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     health = device_health(source)
     system = os.uname()
@@ -794,6 +815,7 @@ def case_options(case, randomness, trace_log):
 
 def benchmark(args, fio, target, plan, color, width):
     samples, traces = {}, {}
+    step_times = []
     bytes_written = 0
     total_steps = args.repeats * len(plan)
     with ExitStack() as cleanup:
@@ -813,12 +835,14 @@ def benchmark(args, fio, target, plan, color, width):
             show_progress(0, total_steps, "准备测试文件", width)
         else:
             print("\n正在初始化测试文件...", flush=True)
+        prepare_started = time.monotonic()
         prepared = run_job(fio, target, test_fd, args.size, "prepare", "prepare",
                            ["--rw=write", f"--bs={MIB}", "--ioengine=libaio", "--direct=1",
                             "--iodepth=8", "--end_fsync=1", "--create_on_open=1", "--fallocate=none"])
         bytes_written = logical_bytes(prepared, "write", "prepare")
         if bytes_written != args.size or os.fstat(test_fd).st_size != args.size:
             raise BenchError("prepare：预写字节数或测试文件大小不符")
+        prepare_time = time.monotonic() - prepare_started
         step = 0
         if not color:
             print(f"初始化完成。测试进度 · {total_steps} 项", flush=True)
@@ -834,6 +858,7 @@ def benchmark(args, fio, target, plan, color, width):
                     show_progress(step - 1, total_steps, title, width)
                 else:
                     print(f"  [{step:02d}/{total_steps:02d}]  {title}  …", end=" ", flush=True)
+                step_started = time.monotonic()
                 trace_log = Path(f"/proc/self/fd/{trace_fd}") / label if case.trace else None
                 job = run_job(fio, target, test_fd, args.size, case.name, label,
                               case_options(case, randomness, trace_log), read_only=read_only,
@@ -850,9 +875,10 @@ def benchmark(args, fio, target, plan, color, width):
                         samples.setdefault(case.result_key(direction), []).append(metrics)
                 if trace_log is not None:
                     traces.setdefault(case.name, []).append(read_trace(trace_log, case.directions[0]))
+                step_times.append((" ".join(title.split()), time.monotonic() - step_started))
                 if not color:
                     print("完成", flush=True)
-    return samples, traces, bytes_written
+    return samples, traces, bytes_written, prepare_time, step_times
 
 
 def summarize(samples):
@@ -1064,6 +1090,24 @@ def format_written(plan, written):
     return ("≥ " if warmup_writes else "") + format_size(written)
 
 
+def print_timings(elapsed, prepare, steps, width, color):
+    testing = sum(duration for _, duration in steps)
+    parts = [f"预写 {prepare:.1f}s", f"测试 {testing:.1f}s"]
+    other = max(0.0, elapsed - prepare - testing)
+    if other >= 0.05:
+        parts.append(f"其他 {other:.1f}s")
+    field_parts("耗时拆分", parts, width, color)
+    print(f"\n{styled('各项耗时', BOLD + CYAN, color)}")
+    rows = [(f"{index:02d} {title}", f"{duration:.1f}s") for index, (title, duration) in enumerate(steps, 1)]
+    time_width = max(len(duration) for _, duration in rows)
+    label_width = min(max(display_width(label) for label, _ in rows), width - time_width - 4)
+    cell_width = label_width + 2 + time_width
+    columns = 2 if 2 * cell_width + 4 <= width else 1
+    cells = [f"{pad(label, label_width)}  {duration:>{time_width}}" for label, duration in rows]
+    for start in range(0, len(cells), columns):
+        print("  " + "  ".join(cells[start:start + columns]))
+
+
 def load_report(path):
     index = path / "summary.json" if path.is_dir() else path
     try:
@@ -1140,6 +1184,15 @@ def recorded_plan(metadata):
 
 def main():
     args = parse_args()
+    if args.check_space:
+        try:
+            check_disk_space(system_test_directory(), args.size)
+        except InsufficientSpace as error:
+            if args.profile != "deep" or error.free < required_space(PRESETS["quick"][0]):
+                raise
+            print(f"\n错误：{error}", file=sys.stderr)
+            return RESELECT_PROFILE
+        return
     color = (sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
              and os.environ.get("TERM", "dumb") != "dumb")
     width = max(26, min(92, shutil.get_terminal_size(fallback=(80, 24)).columns))
@@ -1162,7 +1215,7 @@ def main():
         require_matching_config(baseline[0], make_metadata(args, version, plan))
     started = time.monotonic()
     try:
-        samples, traces, written = benchmark(args, fio, target, plan, color, width)
+        samples, traces, written, prepare_time, step_times = benchmark(args, fio, target, plan, color, width)
     finally:
         if color:
             print("\r\033[2K", end="", flush=True)
@@ -1192,12 +1245,13 @@ def main():
     rule(width, color)
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
+    print_timings(elapsed, prepare_time, step_times, width, color)
 
 
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(signum, interrupt)
 try:
-    main()
+    sys.exit(main())
 except Interrupted as error:
     print(f"\n{error}", file=sys.stderr)
     sys.exit(128 + error.signum)
