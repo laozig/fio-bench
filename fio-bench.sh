@@ -6,19 +6,21 @@ fi
 
 exec python3 - "${0##*/}" "$@" <<'PYTHON'
 import argparse
+import fcntl
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import unicodedata
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +47,10 @@ RESET = "\033[0m"
 ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
 FIELD_WIDTH = 12
 TABLE_LABEL_WIDTH = 9
+TEMP_SUFFIX = "[a-z0-9_]" * 8
+TRACE_PREFIX = ".fio-bench.trace."
+TRACE_MARKER = ".ready"
+TRACE_LOG = re.compile(r"[0-9]+-LONG_(?:READ|WRITE)_bw(?:\.[0-9]+)?\.log")
 
 
 @dataclass(frozen=True)
@@ -484,6 +490,19 @@ def print_memory_benchmark(width, color):
         field_parts("块平均耗时", [f"{label} {value}" for label, value in zip(("读", "写"), times)], width, color)
 
 
+def warn_legacy_test_files(target):
+    for directory in sorted(target.glob(f".fio-bench.{TEMP_SUFFIX}")):
+        with suppress(OSError):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                continue
+            path = directory / "testfile"
+            data = path.lstat()
+            if stat.S_ISREG(data.st_mode) and data.st_uid == os.geteuid():
+                print(f"提示：发现旧版测速文件 {path}（{format_size(data.st_size)}）；"
+                      "请确认旧测速已结束后再删除。", file=sys.stderr)
+
+
 def preflight(args, target, plan, color, width):
     paths = {name: shutil.which(name) for name in ("fio", "findmnt")}
     missing = [name for name, path in paths.items() if not path]
@@ -502,6 +521,7 @@ def preflight(args, target, plan, color, width):
         source, filesystem, mountpoint = (mount[key] for key in ("source", "fstype", "target"))
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BenchError(f"无法识别 {target} 的挂载点：{error}") from error
+    warn_legacy_test_files(target)
     disk = shutil.disk_usage(target)
     free = disk.free
     required = args.size + max(128 * MIB, args.size // 10)
@@ -587,14 +607,16 @@ def stop_fio(process):
         process.communicate()
 
 
-def run_job(fio, work, size, name, label, options, read_only=False):
+def run_job(fio, target, test_fd, size, name, label, options, read_only=False, trace_fd=None):
     command = [fio, *(["--readonly"] if read_only else []), f"--name={name}",
-               "--filename=testfile", f"--size={size}", "--numjobs=1", "--eta=never",
+               f"--filename=/proc/self/fd/{test_fd}", "--allow_file_create=0",
+               f"--size={size}", "--numjobs=1", "--eta=never",
                "--output-format=json", *options]
+    descriptors = (test_fd,) if trace_fd is None else (test_fd, trace_fd)
     try:
-        with subprocess.Popen(command, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        with subprocess.Popen(command, cwd=target, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, errors="replace",
-                              start_new_session=True) as process:
+                              start_new_session=True, pass_fds=descriptors) as process:
             try:
                 stdout, stderr = process.communicate()
             except Interrupted:
@@ -655,6 +677,53 @@ def read_metrics(job, direction, label, case):
         raise BenchError(f"{label}：缺少或无法读取 {direction} 统计：{error}") from error
 
 
+def trace_memory():
+    memory = Path("/dev/shm")
+    with suppress(BenchError, OSError):
+        if memory.is_dir() and capture(["findmnt", "-n", "-o", "FSTYPE", "--target", str(memory)]).strip() == "tmpfs":
+            return memory
+    return None
+
+
+def remove_stale_trace_dirs(memory):
+    for path in memory.glob(f"{TRACE_PREFIX}{TEMP_SUFFIX}"):
+        with suppress(OSError), ExitStack() as cleanup:
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            cleanup.callback(os.close, descriptor)
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                continue
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = os.stat(TRACE_MARKER, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.geteuid() or marker.st_size:
+                continue
+            logs = set(os.listdir(descriptor)) - {TRACE_MARKER}
+            if any(not TRACE_LOG.fullmatch(name) for name in logs):
+                continue
+            for name in logs:
+                os.unlink(name, dir_fd=descriptor)
+            os.unlink(TRACE_MARKER, dir_fd=descriptor)
+            if os.path.samestat(path.lstat(), info):
+                path.rmdir()
+
+
+@contextmanager
+def trace_workspace(memory):
+    work = tempfile.TemporaryDirectory(prefix=TRACE_PREFIX, dir=memory)
+    descriptor = None
+    try:
+        descriptor = os.open(work.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        (Path(work.name) / TRACE_MARKER).touch(mode=0o600, exist_ok=False)
+        yield descriptor
+    finally:
+        try:
+            work.cleanup()
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+
 def read_trace(log_prefix, direction):
     indexes = {"read": 0, "write": 1}
     buckets = {}
@@ -676,7 +745,7 @@ def case_options(case, randomness, trace_log):
     engine, direct = ("psync", 0) if case.sync else ("libaio", 1)
     options = [f"--rw={case.rw}", f"--bs={case.block_size}", f"--iodepth={case.depth}",
                f"--ioengine={engine}", f"--direct={direct}", f"--runtime={case.runtime}s",
-               f"--ramp_time={case.ramp}s", "--group_reporting", "--norandommap", "--allow_file_create=0",
+               f"--ramp_time={case.ramp}s", "--group_reporting", "--norandommap",
                "--clat_percentiles=1", "--percentile_list=95:99", *randomness]
     options.append(f"--io_size={case.limit}" if case.limit else "--time_based")
     if "write" in case.directions:
@@ -695,24 +764,27 @@ def benchmark(args, fio, target, plan, color, width):
     bytes_written = 0
     total_steps = args.repeats * len(plan)
     with ExitStack() as cleanup:
-        trace_dir = None
+        trace_fd = None
+        memory = trace_memory()
+        if memory is not None:
+            remove_stale_trace_dirs(memory)
         if any(case.trace for case in plan):
-            memory = Path("/dev/shm")
-            if not memory.is_dir() or capture(["findmnt", "-n", "-o", "FSTYPE", "--target", str(memory)]).strip() != "tmpfs":
+            if memory is None:
                 raise BenchError("持续吞吐采样需要 /dev/shm 挂载为 tmpfs，以免结果落盘")
-            trace_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=memory)))
-        work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".fio-bench.", dir=target)))
+            trace_fd = cleanup.enter_context(trace_workspace(memory))
+        test_fd = cleanup.enter_context(tempfile.TemporaryFile(dir=target)).fileno()
+        if os.fstat(test_fd).st_nlink:
+            raise BenchError("测试文件无法在写入前解除目录链接，已取消测速")
         if color:
             print()
             show_progress(0, total_steps, "准备测试文件", width)
         else:
             print("\n正在初始化测试文件...", flush=True)
-        prepared = run_job(fio, work, args.size, "prepare", "prepare",
+        prepared = run_job(fio, target, test_fd, args.size, "prepare", "prepare",
                            ["--rw=write", f"--bs={MIB}", "--ioengine=libaio", "--direct=1",
                             "--iodepth=8", "--end_fsync=1", "--create_on_open=1", "--fallocate=none"])
         bytes_written = logical_bytes(prepared, "write", "prepare")
-        path = work / "testfile"
-        if bytes_written != args.size or not path.is_file() or path.stat().st_size != args.size:
+        if bytes_written != args.size or os.fstat(test_fd).st_size != args.size:
             raise BenchError("prepare：预写字节数或测试文件大小不符")
         step = 0
         if not color:
@@ -729,9 +801,10 @@ def benchmark(args, fio, target, plan, color, width):
                     show_progress(step - 1, total_steps, title, width)
                 else:
                     print(f"  [{step:02d}/{total_steps:02d}]  {title}  …", end=" ", flush=True)
-                trace_log = trace_dir / label if case.trace else None
-                job = run_job(fio, work, args.size, case.name, label,
-                              case_options(case, randomness, trace_log), read_only=read_only)
+                trace_log = Path(f"/proc/self/fd/{trace_fd}") / label if case.trace else None
+                job = run_job(fio, target, test_fd, args.size, case.name, label,
+                              case_options(case, randomness, trace_log), read_only=read_only,
+                              trace_fd=trace_fd if case.trace else None)
                 written = logical_bytes(job, "write", label)
                 bytes_written += written
                 if (read_only and written) or (case.limit and written > case.limit):
@@ -1101,8 +1174,8 @@ def main():
     field("逻辑写入", format_written(plan, written), width, color)
 
 
-signal.signal(signal.SIGINT, interrupt)
-signal.signal(signal.SIGTERM, interrupt)
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, interrupt)
 try:
     main()
 except Interrupted as error:
