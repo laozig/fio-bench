@@ -1329,21 +1329,24 @@ def print_details(summary, repeats):
 
 
 def print_report(summary, color, width):
-    for workload in WORKLOADS:
-        pairs = [(direction, summary.get(workload.job_name(direction))) for direction, _ in DIRECTIONS]
-        scale = max((metrics["mb_s"]["median"] for _, metrics in pairs if metrics), default=0)
-        print(styled(f"\n  {workload.title}", BOLD + CYAN, color))
-        bar_width = min(22, max(6, width - FIELD_WIDTH - 43))
-        for direction, metrics in pairs:
-            label = "读取" if direction == "read" else "写入"
-            if metrics is None:
-                field(label, "无有效样本", width, color)
-                continue
-            speed = metrics["mb_s"]["median"]
-            iops = metrics["iops"]["median"]
-            bar = meter(speed, scale, bar_width, color, minimum=1)
-            value = f"{bar}  {format_number(speed, 1)} MB/s  ·  {format_iops(iops)} IOPS"
-            field(label, value, width, color)
+    columns = 4 if width >= 90 else 2 if width >= 50 else 1
+    groups = [WORKLOADS[index:index + columns] for index in range(0, len(WORKLOADS), columns)]
+    label_width = 18
+    cell_width = max(12, (width - label_width - 3) // columns)
+    for group in groups:
+        print()
+        heading = pad("FIO 测试", label_width) + "  " + " ".join(pad(item.title, cell_width) for item in group)
+        print(styled(heading.rstrip(), BOLD + CYAN, color))
+        for direction, label in DIRECTIONS:
+            values = []
+            for workload in group:
+                metrics = summary.get(workload.job_name(direction))
+                value = (f"{format_number(metrics['mb_s']['median'], 1)} / "
+                         f"{format_iops(metrics['iops']['median'])}" if metrics else "—")
+                values.append(pad(value, cell_width))
+            row = pad(f"{label.rstrip(':')} MB/s · IOPS", label_width) + "  " + " ".join(values)
+            print(styled(row.rstrip(), CYAN, color) if direction == "read" else row.rstrip())
+        print()
 
 
 def result_value(summary, key, metric):
