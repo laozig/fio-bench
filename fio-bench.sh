@@ -1627,10 +1627,14 @@ def main():
     numbers = iter("二三四五六七八" if overview else "三四五六七八")
     if overview:
         report_header(width, color)
-        section("一", "设备与配置", color)
+        section("一", "磁盘与测试配置", color)
         current_group = None
+        disk_labels = {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康",
+                       "测试配置", "测试计划", "I/O 引擎", "同步写项", "限写预算"}
         for label, parts in overview:
-            group = overview_group(label)
+            if label not in disk_labels:
+                continue
+            group = "磁盘信息" if label in disk_labels - {"测试配置", "测试计划", "I/O 引擎", "同步写项", "限写预算"} else "测试配置"
             if group != current_group:
                 print("\n" + styled("  " + group, BOLD, color))
                 current_group = group
@@ -1658,6 +1662,17 @@ def main():
     if changes:
         section(next(numbers), changes["title"], color)
         print_comparison(changes)
+    if overview:
+        environment = [(label, parts) for label, parts in overview if label not in disk_labels]
+        if environment:
+            section(next(numbers), "设备环境", color, spaced=True)
+            current_group = None
+            for label, parts in environment:
+                group = overview_group(label)
+                if group != current_group:
+                    print("\n" + styled("  " + group, BOLD, color))
+                    current_group = group
+                field_parts(label, parts, width, color)
     rule(width, color)
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
