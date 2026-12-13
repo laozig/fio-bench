@@ -1323,6 +1323,21 @@ def swatch(text, background, color):
     return styled(text, f"\033[48;5;{background}m\033[38;5;255m", color)
 
 
+def speed_cell(metrics, workload, scale, cell_width, color):
+    if metrics is None:
+        return pad("—", cell_width)
+    speed = metrics["mb_s"]["median"]
+    speed_width = cell_width - 6
+    iops = format_iops(metrics["iops"]["median"])
+    text = pad(format_speed(speed, speed_width), speed_width) + pad(iops.rjust(5), 5) + " "
+    if not color:
+        return text
+    low, high = workload.thresholds
+    background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
+    fill = max(1, round((cell_width - 1) * speed / scale)) if speed and scale else 0
+    return swatch(text[:fill], background, color) + styled(text[fill:], f"\033[{foreground}m", color)
+
+
 def print_details(summary, repeats):
     for workload in WORKLOADS:
         for direction, label in DIRECTIONS:
@@ -1336,38 +1351,19 @@ def print_details(summary, repeats):
 
 
 def print_report(summary, color, width):
-    columns = 4 if width >= 124 else 2 if width >= 58 else 1
-    groups = [WORKLOADS[index:index + columns] for index in range(0, len(WORKLOADS), columns)]
-    label_width = 10
-    cell_width = max(16, (width - label_width - columns - 1) // columns)
-    for group in groups:
-        scales = [max((summary.get(workload.job_name(direction), {}).get("mb_s", {}).get("median") or 0
-                       for direction, _ in DIRECTIONS), default=0) for workload in group]
-        heading = pad("测试项目", label_width) + "│" + "│".join(pad(item.title, cell_width) for item in group)
-        print(styled(heading.rstrip(), BOLD + CYAN, color))
+    cell_width, group_size = table_layout(width)
+    separator = styled("│", CYAN, color)
+    for start in range(0, len(WORKLOADS), group_size):
+        group = WORKLOADS[start:start + group_size]
+        scales = [max(result_value(summary, workload.job_name(direction), "mb_s") or 0
+                      for direction, _ in DIRECTIONS) for workload in group]
+        headings = [f"{pad(workload.title, cell_width - 6)}{'IOPS':>5} " for workload in group]
+        heading = pad("FIO 测试", TABLE_LABEL_WIDTH) + separator.join(headings)
+        print(styled(heading, BOLD + CYAN, color))
         for direction, label in DIRECTIONS:
-            values, bars = [], []
-            for workload, scale in zip(group, scales):
-                metrics = summary.get(workload.job_name(direction))
-                if not metrics:
-                    values.append(pad("—", cell_width))
-                    bars.append(pad("", cell_width))
-                    continue
-                speed = metrics["mb_s"]["median"]
-                value = f"{format_number(speed, 1)} MB/s · {format_iops(metrics['iops']['median'])}"
-                values.append(pad(value, cell_width))
-                length = min(12, max(5, cell_width - 3))
-                filled = min(length, round(length * speed / scale)) if speed and scale else 0
-                if color:
-                    low, high = workload.thresholds
-                    background, _ = COLORS[int(speed >= low) + int(speed >= high)]
-                    bar = swatch("█" * filled, background, color) + styled("░" * (length - filled), MUTED, color)
-                else:
-                    bar = "█" * filled + "░" * (length - filled)
-                bars.append(pad(bar, cell_width))
-            print(styled(pad(label.rstrip(":"), label_width) + "│" + "│".join(values), CYAN, color))
-            print(pad("", label_width) + "│" + "│".join(bars))
-        print()
+            cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
+                     for workload, scale in zip(group, scales))
+            print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
 
 
 def result_value(summary, key, metric):
@@ -1478,6 +1474,7 @@ def print_database_results(summary, width, color):
         speed = metrics.get("mb_s", {}).get("median")
         iops = metrics.get("iops", {}).get("median")
         p99 = metrics.get("sync_p99_ms" if key == "DB_SYNC" else "p99_ms")
+        p99 = p99.get("median") if isinstance(p99, dict) else p99
         length = min(10, max(4, widths[1] - 8))
         bar = meter(speed, scale, length, color, minimum=1) if speed is not None else "—"
         speed_text = f"{bar} {format_number(speed, 1)}" if speed is not None else "—"
