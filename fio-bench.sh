@@ -912,18 +912,23 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
             field("同步写项", sync_mode, width, color)
         if args.write_budget is not None:
             field("限写预算", format_size(args.write_budget), width, color)
-    device = [f"{source} · {filesystem}", *(health[key] for key in ("model", "interface") if health.get(key))]
-    space = [f"总计 {format_size(disk.total)}", f"已用 {format_size(disk.used)} ({percent:.0f}%)",
-             f"可用 {format_size(free)}"]
-    overview = [("磁盘", device), ("磁盘空间", space)]
+    overview = [("测试设备", [f"{source} · {filesystem}"])]
+    for label, key in (("磁盘型号", "model"), ("磁盘接口", "interface")):
+        if health.get(key):
+            overview.append((label, [health[key]]))
+    space = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
+    overview.extend((("磁盘空间", [space]), ("占用率", [f"{percent:.0f}%"])))
     diagnostics = [f"{label} {value}" for label, value in health_fields if label not in ("设备型号", "磁盘接口")]
     if diagnostics:
         overview.append(("磁盘健康", diagnostics))
     config = [mode, size, f"{args.repeats} 轮", version]
     if args.write_budget is not None:
         config.append(f"限写 {format_size(args.write_budget)}")
+    jobs = len(plan) * args.repeats
+    seconds = sum(case.runtime + case.ramp for case in plan) * args.repeats
+    overview.extend((("测试配置", config), ("测试计划", [f"{jobs} 项 · 约 {seconds}s"])))
     engines = [io_mode, f"同步 {sync_mode}"] if sync_mode else [io_mode]
-    overview.extend((("测试配置", config), ("I/O 引擎", engines)))
+    overview.append(("I/O 引擎", engines))
     return overview
 
 
@@ -1374,9 +1379,9 @@ def overview_group(label):
     if label in {"系统", "系统状态", "进程", "区域设置"}:
         return "系统信息"
     if label in {"BIOS", "芯片组", "声卡", "网卡", "CPU", "CPU 状态", "CPU 缓存", "指令集",
-                 "显卡", "内存", "内存线索"}:
+                 "显卡", "内存", "内存线索", "CPU 测速", "内存测速"}:
         return "硬件信息"
-    if label in {"磁盘", "磁盘空间", "磁盘健康"}:
+    if label in {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康"}:
         return "磁盘信息"
     return "测试配置"
 
@@ -1629,7 +1634,12 @@ def main():
             if group != current_group:
                 print("\n" + styled("  " + group, BOLD, color))
                 current_group = group
-            field_parts(label, parts, width, color)
+            if label == "占用率" and parts:
+                percent = float(parts[0].rstrip("%"))
+                usage = meter(percent, 100, min(16, max(4, width - FIELD_WIDTH - 10)), color)
+                field(label, f"{usage}  {percent:.0f}%", width, color, "")
+            else:
+                field_parts(label, parts, width, color)
     if "core" in groups:
         section(next(numbers), "FIO 读写测评", color)
         print_report(summary, color, width)
