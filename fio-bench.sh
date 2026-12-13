@@ -6,6 +6,7 @@ fi
 
 exec python3 - "${0##*/}" "$@" <<'PYTHON'
 import argparse
+import base64
 import fcntl
 import ipaddress
 import json
@@ -30,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-SCRIPT_VERSION = "v2026.12.13.1"
+SCRIPT_VERSION = "v2026.12.13.2"
 MIB = 1024 ** 2
 GIB = 1024 * MIB
 RESELECT_PROFILE = 75
@@ -706,22 +707,24 @@ def masked_public_ip():
     curl = shutil.which("curl")
     if not curl:
         return None
-    try:
-        result = subprocess.run(
-            [curl, "-q", "-fsS", "--connect-timeout", "1", "--max-time", "3",
-             "https://api64.ipify.org"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=3.5,
-        )
-        if result.returncode:
-            return None
-        address = ipaddress.ip_address(result.stdout.decode("ascii", errors="ignore").strip())
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    if address.version == 4:
-        octets = str(address).split(".")
-        return f"{octets[0]}.{octets[1]}.*.*"
-    hextets = [f"{int(part, 16):x}" for part in address.exploded.split(":")]
-    return ":".join(hextets[:3] + ["*"] * 5)
+    for family, endpoint in (("-4", "https://api.ipify.org"), ("-6", "https://api6.ipify.org")):
+        try:
+            result = subprocess.run(
+                [curl, "-q", family, "-fsS", "--connect-timeout", "1", "--max-time", "3", endpoint],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=3.5,
+            )
+            if result.returncode:
+                continue
+            address = ipaddress.ip_address(result.stdout.decode("ascii", errors="ignore").strip())
+            if address.version == 4 and family == "-4":
+                octets = str(address).split(".")
+                return f"{octets[0]}.{octets[1]}.*.*"
+            if address.version == 6 and family == "-6":
+                hextets = [f"{int(part, 16):x}" for part in address.exploded.split(":")]
+                return ":".join(hextets[:3] + ["*"] * 5)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+    return None
 
 
 def sysbench_memory(tool, operation):
@@ -743,7 +746,7 @@ def describe_sysbench(available_threads, details, width, color):
     if not tool:
         if details:
             field_parts("Sysbench", ["未安装，跳过 CPU 和内存测速"], width, color)
-        return []
+        return [("Sysbench", ["未安装，跳过 CPU 和内存测速"])]
     overview = []
     cpu_parts = []
     thread_counts = (1, available_threads) if available_threads > 1 else (1,)
@@ -831,8 +834,7 @@ def describe_environment(deep, details, width, color):
     if models["显卡"]:
         overview.append(("显卡", models["显卡"][:1]))
     overview.extend((("内存", memory), ("内存线索", memory_hints)))
-    if deep:
-        overview.extend(describe_sysbench(cpu_threads, details, width, color))
+    overview.extend(describe_sysbench(cpu_threads, details, width, color))
     return overview
 
 
@@ -912,11 +914,47 @@ def benchmark_view(args, target, plan, color, width, interactive):
         yield fio, version, overview, color or temporary
 
 
+def disk_properties(source):
+    rows = []
+    if isinstance(source, str) and source.startswith("/dev/"):
+        device = Path(source.split("[", 1)[0]).resolve().name
+        with suppress(OSError, RuntimeError):
+            path = (Path("/sys/class/block") / device).resolve(strict=True)
+            queue = path / "queue"
+            if not queue.is_dir() and (path / "partition").exists():
+                queue = path.parent / "queue"
+            logical, physical = (read_text(queue / name) for name in
+                                 ("logical_block_size", "physical_block_size"))
+            sectors = [f"{label} {value} B" for label, value in
+                       (("逻辑", logical), ("物理", physical)) if value.isdigit()]
+            if sectors:
+                rows.append(("扇区大小", sectors))
+            scheduler = re.search(r"\[([^\]]+)\]", read_text(queue / "scheduler"))
+            if scheduler:
+                rows.append(("I/O 调度", [scheduler[1]]))
+            cache = read_text(queue / "write_cache")
+            if cache in ("write back", "write through"):
+                rows.append(("写入缓存", [cache]))
+            rotational = read_text(queue / "rotational")
+            if rotational in ("0", "1"):
+                rows.append(("旋转标志", [f"{rotational}（系统呈报）"]))
+            discard = read_text(queue / "discard_max_bytes")
+            if discard.isdigit():
+                rows.append(("TRIM/discard", [f"系统上限 {format_size(int(discard))}"]))
+    with suppress(OSError):
+        filesystem = os.statvfs("/")
+        if filesystem.f_files:
+            used = filesystem.f_files - filesystem.f_ffree
+            rows.append(("Inode 使用", [f"{used:,} / {filesystem.f_files:,} ({used / filesystem.f_files:.0%})"]))
+    return rows
+
+
 def describe_disk(args, source, filesystem, disk, health, version, plan, details, width, color):
     free = disk.free
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
     size = format_size(args.size)
     health_fields = health_rows(health, details=args.health)
+    properties = disk_properties(source)
     percent = 100 * disk.used / disk.total if disk.total else 0
     io_mode = "libaio / Direct I/O"
     sync_mode = "psync / 缓冲写 + fdatasync" if any(case.sync for case in plan) else ""
@@ -925,6 +963,8 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
         field("测试设备", f"{source} · {filesystem}", width, color)
         for label, value in health_fields:
             field(label, value, width, color)
+        for label, values in properties:
+            field_parts(label, values, width, color)
         capacity = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
         if display_width(capacity) <= width - FIELD_WIDTH:
             field("磁盘空间", capacity, width, color, STORAGE_BADGE)
@@ -948,6 +988,7 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
             overview.append((label, [health[key]]))
     space = f"总计 {format_size(disk.total)}  /  已用 {format_size(disk.used)}  /  可用 {format_size(free)}"
     overview.extend((("磁盘空间", [space]), ("占用率", [f"{percent:.0f}%"])))
+    overview.extend(properties)
     diagnostics = [f"{label} {value}" for label, value in health_fields if label not in ("设备型号", "磁盘接口")]
     if diagnostics:
         overview.append(("磁盘健康", diagnostics))
@@ -1336,7 +1377,8 @@ def export_report(args, version, plan, overview, summary, traces, written, elaps
         report_id = result.get("id", "")
         if not re.fullmatch(r"[0-9a-f]{32}", report_id):
             raise BenchError("报告服务返回了无效编号")
-        return f"https://laozig.github.io/fio-bench/?v={report_id}#{report_id}", None
+        token = base64.urlsafe_b64encode(bytes.fromhex(report_id)).decode("ascii").rstrip("=")
+        return f"https://laozig.github.io/fio-bench/?r={token}", None
     except (OSError, subprocess.TimeoutExpired, ValueError, BenchError) as error:
         return None, str(error)
 
@@ -1412,9 +1454,9 @@ def overview_group(label):
     if label in {"系统", "系统状态", "进程", "区域设置", "公网 IP"}:
         return "系统信息"
     if label in {"BIOS", "芯片组", "声卡", "网卡", "CPU", "CPU 状态", "CPU 缓存", "指令集",
-                 "显卡", "内存", "内存线索", "CPU 测速", "内存测速"}:
+                 "显卡", "内存", "内存线索", "CPU 测速", "内存测速", "Sysbench"}:
         return "硬件信息"
-    if label in {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康"}:
+    if label in {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康", "扇区大小", "I/O 调度", "写入缓存", "旋转标志", "TRIM/discard", "Inode 使用"}:
         return "磁盘信息"
     return "测试配置"
 
@@ -1659,7 +1701,7 @@ def main():
     groups = {case.group for case in plan}
     if args.profile == "deep" and overview:
         report_header(width, color)
-        disk_labels = {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康",
+        disk_labels = {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康", "扇区大小", "I/O 调度", "写入缓存", "旋转标志", "TRIM/discard", "Inode 使用",
                        "测试配置", "测试计划", "I/O 引擎", "同步写项", "限写预算"}
         section("一", "设备环境", color)
         current_group = None

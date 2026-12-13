@@ -13,6 +13,10 @@
 <script>
 const root=document.querySelector('#report');
 const REPORT_APIS=['https://fio-api.456121212.xyz','https://fio-bench-report-api.laozig86.workers.dev'];
+function reportToken(id){return btoa(String.fromCharCode(...id.match(/../g).map(part=>parseInt(part,16)))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')}
+function reportId(value){if(/^[0-9a-f]{32}$/.test(value))return value;if(!/^[A-Za-z0-9_-]{22}$/.test(value))throw Error('报告编号格式无效');const binary=atob(value.replaceAll('-','+').replaceAll('_','/')+'=='),id=[...binary].map(ch=>ch.charCodeAt(0).toString(16).padStart(2,'0')).join('');if(!/^[0-9a-f]{32}$/.test(id)||reportToken(id)!==value)throw Error('报告编号格式无效');return id}
+function currentReportId(){const token=new URLSearchParams(location.search).get('r')||location.hash.slice(1);return token?reportId(token):null}
+function reportUrl(id){return `${location.origin}${location.pathname}?r=${reportToken(id)}`}
 const svgNS='http://www.w3.org/2000/svg';
 const profiles={quick:'快测',compare:'复测',sweep:'块大小扫描',sustained:'持续吞吐',db:'数据库 I/O',deep:'完整深测'};
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}
@@ -23,12 +27,12 @@ function fmtSpeed(value){const n=Number(value)||0,p=n<10?2:n<100?1:0,text=`${n.t
 function fmtIops(value){const n=Number(value)||0;if(n<1000)return `${n.toFixed(0)}`;const factor=n<1e6?1000:1e6,unit=n<1e6?'k':'m',p=n<10*factor?1:0;return `${(n/factor).toFixed(p)}${unit}`}
 function bytes(value){const n=Number(value)||0;return `${(n/1073741824).toFixed(2)} GiB`}
 function reportDate(value){const date=new Date(value);if(Number.isNaN(date.getTime()))return '';const p=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(date).map(part=>[part.type,part.value]));return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second}`}
-const diskOverviewLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
+const diskOverviewLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','扇区大小','I/O 调度','写入缓存','旋转标志','TRIM/discard','Inode 使用','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
 function scriptVersion(metadata){if(metadata.script_version){const digest=/^[0-9a-f]{64}$/.test(metadata.script_sha256||'')?` / ${metadata.script_sha256.slice(0,8)}`:'';return metadata.script_version+digest}const revision=String(metadata.revision||'');return /^[0-9a-f]{40}$/.test(revision)?revision.slice(0,7):'未记录（旧报告）'}
 function mdCell(value){return String(value??'—').replaceAll('|','\\|').replace(/[\r\n]+/g,' ')}
 function mdTable(headers,rows){return [`| ${headers.map(mdCell).join(' | ')} |`,`| ${headers.map(()=>':--').join(' | ')} |`,...rows.map(row=>`| ${row.map(mdCell).join(' | ')} |`)].join('\n')}
 function markdownReport(data,records){
- const m=data.metadata,rows=data.overview||[],link=`${location.origin}${location.pathname}${location.search}${location.hash}`,stamp=reportDate(data.generated_at),version=scriptVersion(m);
+ const m=data.metadata,rows=data.overview||[],link=reportUrl(currentReportId()),stamp=reportDate(data.generated_at),version=scriptVersion(m);
  const esc='\x1b[',reset=`${esc}0m`,color=(value,code)=>`${esc}${code}m${value}${reset}`;
  const width=78,visibleWidth=value=>[...String(value)].reduce((n,ch)=>n+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch)?2:1),0);
  const pad=(value,size,right=false)=>{const text=String(value),spaces=' '.repeat(Math.max(0,size-visibleWidth(text)));return right?spaces+text:text+spaces};
@@ -107,8 +111,8 @@ function renderReport(data,records){
  y+=19;svgText(svg,width/2,y,`${stamp} 北京时间 · 版本 ${version}`,'sub',{ 'text-anchor':'middle'});
  y+=19;svgText(svg,width/2,y,`${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 版本未知'} · ${m.repeats} 轮 · ${m.ioengine}${m.direct?' / Direct I/O':''} · ${(m.tests||[]).length} 项测试`,'sub',{ 'text-anchor':'middle'});y+=12;rule();
  heading('一、设备环境');
- let currentGroup='';const groups={系统:'系统信息','系统状态':'系统信息',进程:'系统信息',区域设置:'系统信息','公网 IP':'系统信息',BIOS:'硬件信息',芯片组:'硬件信息',声卡:'硬件信息',网卡:'硬件信息',CPU:'硬件信息','CPU 状态':'硬件信息','CPU 缓存':'硬件信息',指令集:'硬件信息',显卡:'硬件信息',内存:'硬件信息','内存线索':'硬件信息','CPU 测速':'硬件信息','内存测速':'硬件信息',磁盘:'磁盘信息','测试设备':'磁盘信息','磁盘型号':'磁盘信息','磁盘接口':'磁盘信息','磁盘空间':'磁盘信息',占用率:'磁盘信息','磁盘健康':'磁盘信息','测试配置':'测试配置','测试计划':'测试配置','I/O 引擎':'测试配置'};
- const diskLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
+ let currentGroup='';const groups={系统:'系统信息','系统状态':'系统信息',进程:'系统信息',区域设置:'系统信息','公网 IP':'系统信息',BIOS:'硬件信息',芯片组:'硬件信息',声卡:'硬件信息',网卡:'硬件信息',CPU:'硬件信息','CPU 状态':'硬件信息','CPU 缓存':'硬件信息',指令集:'硬件信息',显卡:'硬件信息',内存:'硬件信息','内存线索':'硬件信息',Sysbench:'硬件信息','CPU 测速':'硬件信息','内存测速':'硬件信息',磁盘:'磁盘信息','测试设备':'磁盘信息','磁盘型号':'磁盘信息','磁盘接口':'磁盘信息','磁盘空间':'磁盘信息',占用率:'磁盘信息','磁盘健康':'磁盘信息','扇区大小':'磁盘信息','I/O 调度':'磁盘信息','写入缓存':'磁盘信息','旋转标志':'磁盘信息','TRIM/discard':'磁盘信息','Inode 使用':'磁盘信息','测试配置':'测试配置','测试计划':'测试配置','I/O 引擎':'测试配置'};
+ const diskLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','扇区大小','I/O 调度','写入缓存','旋转标志','TRIM/discard','Inode 使用','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
  const overviewRows=data.overview||[];
  for(const row of overviewRows.filter(item=>!diskLabels.has(item.label))){const group=groups[row.label]||'硬件信息';if(group!==currentGroup){y+=8;svgText(svg,54,y,group,'group-title');y+=21;currentGroup=group}const value=(row.values||[]).join(' · ')||'—';svgText(svg,54,y,row.label,'label');svgText(svg,206,y,value,'body');y+=25}
  heading('二、磁盘与测试配置');currentGroup='';
@@ -152,7 +156,7 @@ function renderReport(data,records){
 }
 function render(data){if(!data||data.schema!==1||!data.metadata||!data.summary)throw Error('报告格式不受支持');renderReport(data,recordsFor(data))}
 async function fetchReport(id){let lastError;for(const api of REPORT_APIS){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);try{const response=await fetch(`${api}/api/reports/${id}`,{cache:'no-store',signal:controller.signal});if(response.status===404)throw Error('报告不存在或已过期');if(!response.ok){lastError=Error(`报告接口返回 ${response.status}`);continue}return await response.json()}catch(error){if(error.message==='报告不存在或已过期')throw error;lastError=error}finally{clearTimeout(timer)}}if(lastError?.name==='AbortError')throw Error('报告接口连接超时');if(lastError instanceof TypeError)throw Error('无法连接报告接口，请检查网络后重试');throw lastError||Error('报告读取失败')}
-async function loadHash(){const id=location.hash.slice(1);if(!id){root.replaceChildren(node('div','用测速命令生成报告后，打开终端输出的短链接查看完整结果。','panel empty'));return}if(!/^[0-9a-f]{32}$/.test(id)){root.replaceChildren(node('div','报告编号格式无效。','panel empty error'));return}root.replaceChildren(node('div','正在连接报告服务…','panel empty'));try{render(await fetchReport(id))}catch(e){const message=node('div',`${e.message}。报告数据仍保存在服务端，可以稍后重试。`,'panel empty error'),retry=node('button','重试读取报告','copy-button');retry.type='button';retry.addEventListener('click',loadHash);root.replaceChildren(message,retry)}}
+async function loadHash(){let id;try{id=currentReportId()}catch(error){root.replaceChildren(node('div',`${error.message}。`,'panel empty error'));return}if(!id){root.replaceChildren(node('div','用测速命令生成报告后，打开终端输出的短链接查看完整结果。','panel empty'));return}root.replaceChildren(node('div','正在连接报告服务…','panel empty'));try{const data=await fetchReport(id);render(data);history.replaceState(null,'',reportUrl(id))}catch(e){const message=node('div',`${e.message}。报告数据仍保存在服务端，可以稍后重试。`,'panel empty error'),retry=node('button','重试读取报告','copy-button');retry.type='button';retry.addEventListener('click',loadHash);root.replaceChildren(message,retry)}}
 loadHash();
 </script>
 </html>
