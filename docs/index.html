@@ -20,6 +20,7 @@
 </main>
 <script>
 const root=document.querySelector('#report');
+const REPORT_API='https://fio-api.456121212.xyz';
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}
 function section(title){const card=node('section',undefined,'card');card.append(node('h2',title));root.append(card);return card}
 function render(data){
@@ -34,7 +35,7 @@ function render(data){
   for(const [key,metrics] of Object.entries(data.summary)){const row=node('tr');row.append(node('td',labels[key]||key));for(const metric of ['mb_s','iops','p95_ms','p99_ms','sync_p99_ms']){const value=metrics[metric]?.median;row.append(node('td',value===undefined?'—':Number(value).toLocaleString(undefined,{maximumFractionDigits:3})))}body.append(row)}table.append(body);wrap.append(table);card.append(wrap);
   const actions=node('div',undefined,'actions'),download=node('a','下载 JSON 报告','file-button'),blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});download.href=URL.createObjectURL(blob);download.download='fio-bench-report.json';actions.append(download);card.append(actions);
 }
-async function loadHash(){if(!location.hash.slice(1))return;try{const encoded=location.hash.slice(1).replace(/-/g,'+').replace(/_/g,'/');const raw=Uint8Array.from(atob(encoded+'='.repeat((4-encoded.length%4)%4)),c=>c.charCodeAt(0));const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate'));render(JSON.parse(await new Response(stream).text()))}catch(e){root.replaceChildren(node('p','无法读取分享链接中的报告，请选择 JSON 文件。','muted'))}}
+async function loadHash(){const id=location.hash.slice(1);if(!id)return;if(!/^[0-9a-f]{32}$/.test(id)){root.replaceChildren(node('p','报告链接格式无效，请选择 JSON 文件。','muted'));return}try{const response=await fetch(`${REPORT_API}/api/reports/${id}`);if(!response.ok)throw Error(response.status===404?'报告不存在或已过期':'报告读取失败');render(await response.json())}catch(e){root.replaceChildren(node('p',`${e.message}。也可以选择 JSON 报告文件查看。`,'muted'))}}
 document.querySelector('#file').addEventListener('change',async e=>{const file=e.target.files?.[0];if(!file)return;try{render(JSON.parse(await file.text()))}catch(err){root.replaceChildren(node('p',`读取失败：${err.message}`,'muted'))}});
 loadHash();
 </script>

@@ -22,8 +22,6 @@ import sys
 import tempfile
 import termios
 import time
-import base64
-import zlib
 import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -1283,11 +1281,28 @@ def export_report(args, version, plan, overview, summary, traces, written, elaps
     }
     stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
     path = Path.cwd() / f"fio-bench-report-{stamp}.json"
-    path.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-    packed = base64.urlsafe_b64encode(zlib.compress(json.dumps(report, ensure_ascii=False,
-                                                               separators=(",", ":")).encode(), 9)).decode().rstrip("=")
-    url = "https://laozig.github.io/fio-bench/#" + packed
-    return path, url
+    payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(payload + b"\n")
+    api = os.environ.get("FIO_BENCH_REPORT_API", "https://fio-api.456121212.xyz")
+    curl = shutil.which("curl")
+    if not curl:
+        return path, None, "未找到 curl"
+    try:
+        response = subprocess.run(
+            [curl, "-q", "-fsS", "--connect-timeout", "8", "--max-time", "20",
+             "-H", "Content-Type: application/json", "-H", "Origin: https://laozig.github.io",
+             "--data-binary", f"@{path}", api + "/api/reports"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            errors="replace", check=False, timeout=22)
+        if response.returncode:
+            return path, None, response.stderr.strip() or f"curl 退出码 {response.returncode}"
+        result = json.loads(response.stdout)
+        report_id = result.get("id", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", report_id):
+            raise BenchError("报告服务返回了无效编号")
+        return path, "https://laozig.github.io/fio-bench/#" + report_id, None
+    except (OSError, subprocess.TimeoutExpired, ValueError, BenchError) as error:
+        return path, None, str(error)
 
 
 def format_iops(value):
@@ -1644,9 +1659,12 @@ def main():
     field("逻辑写入", format_written(plan, written), width, color)
     print_timings(elapsed, prepare_time, testing_time, width, color)
     if exported:
-        path, url = exported
+        path, url, error = exported
         print(f"\nJSON 报告：{path}")
-        print(f"网页报告：{url}")
+        if url:
+            print(f"网页报告：{url}")
+        else:
+            print(f"网页报告上传失败：{error}", file=sys.stderr)
 
 
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
