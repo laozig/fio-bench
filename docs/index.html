@@ -26,7 +26,48 @@ function reportDate(value){const date=new Date(value);if(Number.isNaN(date.getTi
 const diskOverviewLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
 function mdCell(value){return String(value??'—').replaceAll('|','\\|').replace(/[\r\n]+/g,' ')}
 function mdTable(headers,rows){return [`| ${headers.map(mdCell).join(' | ')} |`,`| ${headers.map(()=>':--').join(' | ')} |`,...rows.map(row=>`| ${row.map(mdCell).join(' | ')} |`)].join('\n')}
-function markdownReport(data,records){const m=data.metadata,rows=data.overview||[],link=`${location.origin}${location.pathname}${location.search}${location.hash}`,stamp=reportDate(data.generated_at),out=[`# FIO 磁盘性能报告`,'',`> ${stamp} 北京时间 · 版本 ${m.revision||'main'} · ${profiles[m.profile]||m.profile} · ${bytes(m.size_bytes)} 临时文件 · ${m.repeats} 轮 · ${m.fio_version||'fio 未知'}`,'',`项目：[fio-bench](https://github.com/laozig/fio-bench) · [网页报告](${link})`,'','运行命令：', '```bash','bash <(curl -fsSL https://laozig.github.io/fio-bench/run)','```','','## 一、设备环境'];const environment=rows.filter(row=>!diskOverviewLabels.has(row.label));out.push(mdTable(['项目','信息'],environment.map(row=>[row.label,(row.values||[]).join(' · ')])));out.push('','## 二、磁盘与测试配置');const disk=rows.filter(row=>diskOverviewLabels.has(row.label));out.push(mdTable(['项目','信息'],disk.map(row=>[row.label,(row.values||[]).join(' · ')])));out.push('','## 三、FIO 读写测评');const workloads=m.workloads_in_order||[];if(workloads.length){const resultRows=[];for(const w of workloads)for(const [direction,label] of [['READ','读取'],['WRITE','写入']]){const metric=data.summary[`${w.key}_${direction}`];if(metric)resultRows.push([w.title,label,`${fmt(metric.mb_s?.median,2)} MB/s`,`${fmtIops(metric.iops?.median)} IOPS`])}out.push(mdTable(['测试项目','方向','吞吐','IOPS'],resultRows))}const sweep=records.filter(r=>r.key.startsWith('SWEEP'));if(sweep.length){out.push('','## 四、不同块大小 · 顺序 Q4');out.push(mdTable(['块大小','读取 MB/s','写入 MB/s'],[...new Set(sweep.map(r=>r.key.match(/^SWEEP(\d+)_/)?.[1]).filter(Boolean))].map(block=>[block==='1048576'?'1 MiB':`${Number(block)/1024} KiB`,fmt(sweep.find(r=>r.key===`SWEEP${block}_READ`)?.metrics.mb_s?.median,2),fmt(sweep.find(r=>r.key===`SWEEP${block}_WRITE`)?.metrics.mb_s?.median,2)])))}const traces=Object.entries(data.traces||{}).filter(([key,value])=>key.startsWith('LONG_')&&Array.isArray(value)&&value.length);if(traces.length){out.push('','## 五、持续读写');out.push(mdTable(['操作','开头 MB/s','结尾 MB/s','变化'],traces.map(([key,series])=>{const edge=traceEdges(series),start=edge?.[0],end=edge?.[1],change=start?((end/start-1)*100):0;return [key.endsWith('READ')?'读取':'写入',fmt(start,1),fmt(end,1),start===undefined?'—':`${change>0?'上升':'下降'} ${Math.abs(change).toFixed(1)}%`]})))}const db=records.filter(r=>r.key.startsWith('DB_'));if(db.length){out.push('','## 六、数据库式读写与保存');out.push(mdTable(['测试项目','MB/s','IOPS','P99'],db.map(r=>[r.key==='DB_SYNC'?'同步写入':r.key.endsWith('READ')?'混合读取':'混合写入',fmt(r.metrics.mb_s?.median,2),fmtIops(r.metrics.iops?.median),`${fmt(r.key==='DB_SYNC'?r.metrics.sync_p99_ms?.median:r.metrics.p99_ms?.median,3)} ms`])))}out.push('',`完成：${(m.tests||[]).length} 项 · ${(Number(data.elapsed_seconds)||0).toFixed(1)} 秒`,`逻辑写入：${bytes(data.logical_bytes_written)}`,'','---','测试结果受虚拟化、宿主机负载和存储策略影响。');return out.join('\n')}
+function markdownReport(data,records){
+ const m=data.metadata,rows=data.overview||[],link=`${location.origin}${location.pathname}${location.search}${location.hash}`,stamp=reportDate(data.generated_at),esc='\x1b[',reset=`${esc}0m`;
+ const color=(value,code)=>`${esc}${code}m${value}${reset}`;
+ const disk=rows.filter(row=>diskOverviewLabels.has(row.label));
+ const env=rows.filter(row=>!diskOverviewLabels.has(row.label));
+ const field=row=>`${row.label}：${(row.values||[]).join(' · ')||'—'}`;
+ const line='─'.repeat(88),out=[':::: tabs','::: tab-item 💽 磁盘性能报告','```ansi',line,
+  color('FIO 磁盘性能报告', '1;36'),
+  'https://github.com/laozig/fio-bench',
+  'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)',
+  `${stamp} 北京时间 · 版本 ${m.revision||'main'} · ${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 未知'}`,
+  line,'一、设备与配置'];
+ for(const row of env)out.push(field(row));
+ out.push('','磁盘与测试配置');
+ for(const row of disk)out.push(field(row));
+ const workloads=m.workloads_in_order||[];
+ if(workloads.length){
+  out.push('', '二、FIO 读写测评');
+  const labelWidth=8,cellWidth=20;
+  const pad=(value,width)=>String(value).padEnd(width,' ');
+  out.push(`${pad('测试项目',labelWidth)}│${workloads.map(w=>pad(w.title,cellWidth)).join('│')}`);
+  for(const [direction,label] of [['READ','读取'],['WRITE','写入']]){
+   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return pad('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=pad(`${fmt(speed,1)} MB/s · ${fmtIops(metric.iops?.median)} IOPS`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;30;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
+   out.push(`${pad(label,labelWidth)}│${cells.join('│')}`)
+  }
+ }
+ const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
+ if(sweep.length){
+  out.push('', '三、不同块大小 · 顺序 Q4 · MB/s','块大小       读取                         写入');
+  const blocks=[...new Set(sweep.map(r=>r.key.match(/^SWEEP(\d+)_/)?.[1]).filter(Boolean))],max=Math.max(...sweep.map(r=>Number(r.metrics.mb_s?.median)||0),1);
+  for(const block of blocks){const name=block==='1048576'?'1 MiB':`${Number(block)/1024} KiB`,read=sweep.find(r=>r.key===`SWEEP${block}_READ`),write=sweep.find(r=>r.key===`SWEEP${block}_WRITE`),bar=r=>{const value=Number(r?.metrics.mb_s?.median)||0,n=Math.max(1,Math.round(value/max*18));return `${fmt(value,1).padStart(9)} ${color('█'.repeat(n),'36')}${'░'.repeat(18-n)}`};out.push(`${name.padEnd(12)} ${bar(read)}   ${bar(write)}`)}
+ }
+ const traces=Object.entries(data.traces||{}).filter(([key,value])=>key.startsWith('LONG_')&&Array.isArray(value)&&value.length);
+ if(traces.length){out.push('', '四、持续读写 · 首尾平均 MB/s');for(const [key,series] of traces){const edge=traceEdges(series),start=edge?.[0],end=edge?.[1],change=start?(end/start-1)*100:0;out.push(`${key.endsWith('READ')?'读取':'写入'}：开头 ${fmt(start,1)} · 结尾 ${fmt(end,1)} · ${start===undefined?'—':`${change>=0?'上升':'下降'} ${Math.abs(change).toFixed(1)}%`}`)}}
+ const db=records.filter(r=>r.key.startsWith('DB_'));
+ if(db.length){out.push('', '五、数据库式读写与保存 · 4 KiB · 混合 70/30','测试项目       吞吐 MB/s       IOPS       P99');for(const r of db){const label=r.key==='DB_SYNC'?'同步写入':r.key.endsWith('READ')?'混合读取':'混合写入',p99=r.key==='DB_SYNC'?r.metrics.sync_p99_ms?.median:r.metrics.p99_ms?.median;out.push(`${label.padEnd(14)} ${fmt(r.metrics.mb_s?.median,2).padStart(10)} ${fmtIops(r.metrics.iops?.median).padStart(12)} ${fmt(p99,3).padStart(11)} ms`)}}
+ const coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`]));
+ const other=records.filter(r=>!coreKeys.has(r.key)&&!r.key.startsWith('SWEEP')&&!r.key.startsWith('DB_')&&!r.key.startsWith('LONG_'));
+ if(other.length){out.push('', '六、其他磁盘测试');for(const r of other)out.push(`${r.label}：${fmt(r.metrics.mb_s?.median,2)} MB/s · ${fmtIops(r.metrics.iops?.median)} IOPS`)}
+ out.push('',`测试完成：${(m.tests||[]).length} 项 · ${(Number(data.elapsed_seconds)||0).toFixed(1)} 秒`,`逻辑写入：${bytes(data.logical_bytes_written)}`,'测试结果受虚拟化、宿主机负载和存储策略影响。',line,'```',':::','::: tab-item 🌐网页报告',`[打开 SVG 网页报告](${link})`,':::', '::::');
+ return out.join('\n')
+}
 async function copyMarkdown(data,records,button){const original=button.textContent;try{const text=markdownReport(data,records);if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(text);else{const input=node('textarea',text);input.style.position='fixed';input.style.opacity='0';document.body.append(input);input.select();if(!document.execCommand('copy'))throw Error('浏览器拒绝访问剪贴板');input.remove()}button.textContent='已复制，可粘贴到 NodeSeek';setTimeout(()=>button.textContent=original,2200)}catch(error){button.textContent='复制失败，请检查剪贴板权限';setTimeout(()=>button.textContent=original,2600)}}
 function recordsFor(data){const labels={};for(const test of data.metadata.tests||[]){const dirs=test.rw==='randrw'?['READ','WRITE']:[test.rw.toUpperCase().replace('RAND','')];for(const dir of dirs){const key=test.rw==='randrw'?`${test.name}_${dir}`:test.name;const suffix=test.rw==='randrw'||test.rw==='write'||test.name.endsWith('_WRITE')?' · 写':test.rw==='read'||test.name.endsWith('_READ')?' · 读':'';labels[key]=`${test.title}${suffix}`}}
  return Object.entries(data.summary).map(([key,metrics])=>({key,label:labels[key]||key,metrics}));}
