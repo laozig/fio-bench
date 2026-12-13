@@ -144,9 +144,9 @@ def parse_args():
     parser.add_argument("--ramp", type=int, metavar="SEC", help="覆盖每项预热时间（秒，可为 0）")
     parser.add_argument("--repeats", type=int, default=1, metavar="N",
                         help="重复该档位的所有测试（默认 1；用 3 做复测）")
-    parser.add_argument("--details", action="store_true", help="在主表之后显示 P95/P99 延迟详情")
+    parser.add_argument("--details", action="store_true", help="显示每轮吞吐与 IOPS 范围")
     parser.add_argument("--health", action="store_true", help="额外显示 SMART 探测状态（可见指标默认显示）")
-    parser.add_argument("--no-web-report", action="store_true", help="不生成网页报告链接和 JSON 文件")
+    parser.add_argument("--no-web-report", action="store_true", help="不上传数据或生成网页报告链接")
     parser.add_argument("--write-budget", type=parse_size, metavar="SIZE", help="逻辑写入总预算，含预写；限写项不预热")
     parser.add_argument("--baseline", type=Path, metavar="REPORT", help="与旧的归档目录或 summary.json 对比")
     parser.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
@@ -1010,19 +1010,11 @@ def read_metrics(job, direction, label, case):
             if case.rw == "randrw":
                 return None
             raise ValueError("没有完成 I/O")
-        percentiles = data["clat_ns"]["percentile"]
         metrics = {
             "mb_s": data["bw_bytes"] / 1_000_000,
             "iops": data["iops"],
-            "p95_ms": percentiles["95.000000"] / 1_000_000,
-            "p99_ms": percentiles["99.000000"] / 1_000_000,
             "io_bytes": logical_bytes(job, direction, label),
         }
-        if case.sync:
-            latency = (job.get("sync") or {}).get("lat_ns") or {}
-            sync_p99 = (latency.get("percentile") or {}).get("99.000000")
-            if sync_p99 is not None:
-                metrics["sync_p99_ms"] = sync_p99 / 1_000_000
         if not all(math.isfinite(value) and value >= 0 for value in metrics.values()):
             raise ValueError("统计值不是有效的非负数")
         return metrics
@@ -1286,11 +1278,12 @@ def export_report(args, version, plan, overview, summary, traces, written, elaps
         return None, "未找到 curl"
     try:
         response = subprocess.run(
-            [curl, "-q", "-fsS", "--connect-timeout", "8", "--max-time", "20",
-             "-H", "Content-Type: application/json", "-H", "Origin: https://laozig.github.io",
+            [curl, "-q", "-4", "-fsS", "--connect-timeout", "10", "--max-time", "40",
+             "-H", "Content-Type: application/json", "-H", f"Content-Length: {len(payload)}",
+             "-H", "Origin: https://laozig.github.io",
              "--data-binary", "@-", api + "/api/reports"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            check=False, timeout=22, input=payload)
+            check=False, timeout=42, input=payload)
         if response.returncode:
             detail = response.stderr.decode("utf-8", errors="replace").strip()
             return None, detail or f"curl 退出码 {response.returncode}"
@@ -1323,50 +1316,34 @@ def swatch(text, background, color):
     return styled(text, f"\033[48;5;{background}m\033[38;5;255m", color)
 
 
-def speed_cell(metrics, workload, scale, cell_width, color):
-    if metrics is None:
-        return pad("—", cell_width)
-    speed = metrics["mb_s"]["median"]
-    speed_width = cell_width - 6
-    iops = format_iops(metrics["iops"]["median"])
-    text = pad(format_speed(speed, speed_width), speed_width) + pad(iops.rjust(5), 5) + " "
-    if not color:
-        return text
-    low, high = workload.thresholds
-    background, foreground = COLORS[int(speed >= low) + int(speed >= high)]
-    fill = max(1, round((cell_width - 1) * speed / scale)) if speed and scale else 0
-    return swatch(text[:fill], background, color) + styled(text[fill:], f"\033[{foreground}m", color)
-
-
 def print_details(summary, repeats):
     for workload in WORKLOADS:
         for direction, label in DIRECTIONS:
             metrics = summary.get(workload.job_name(direction))
             if metrics is None:
                 continue
-            p95 = metrics["p95_ms"]["median"]
-            p99 = metrics["p99_ms"]["median"]
-            line = f"  {workload.title:<9} {label} {p95:.3g}/{p99:.3g} ms"
-            if repeats > 1:
-                speed = metrics["mb_s"]
-                line += f"；{speed['min']:.4g}–{speed['max']:.4g} MB/s"
-            print(line)
+            speed, iops = metrics["mb_s"], metrics["iops"]
+            print(f"  {workload.title} · {label}：吞吐 {format_number(speed['min'], 1)}–"
+                  f"{format_number(speed['max'], 1)} MB/s · IOPS {format_iops(iops['min'])}–"
+                  f"{format_iops(iops['max'])}（{repeats} 轮）")
 
 
 def print_report(summary, color, width):
-    cell_width, group_size = table_layout(width)
-    separator = styled("│", CYAN, color)
-    for start in range(0, len(WORKLOADS), group_size):
-        group = WORKLOADS[start:start + group_size]
-        scales = [max(result_value(summary, workload.job_name(direction), "mb_s") or 0 for direction, _ in DIRECTIONS)
-                  for workload in group]
-        headings = [f"{pad(workload.title, cell_width - 6)}{'IOPS':>5} " for workload in group]
-        heading = pad("FIO 测试", TABLE_LABEL_WIDTH) + "│".join(headings)
-        print(styled(heading, BOLD + CYAN, color))
-        for direction, label in DIRECTIONS:
-            cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
-                     for workload, scale in zip(group, scales))
-            print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
+    for workload in WORKLOADS:
+        pairs = [(direction, summary.get(workload.job_name(direction))) for direction, _ in DIRECTIONS]
+        scale = max((metrics["mb_s"]["median"] for _, metrics in pairs if metrics), default=0)
+        print(styled(f"\n  {workload.title}", BOLD + CYAN, color))
+        bar_width = min(22, max(6, width - FIELD_WIDTH - 43))
+        for direction, metrics in pairs:
+            label = "读取" if direction == "read" else "写入"
+            if metrics is None:
+                field(label, "无有效样本", width, color)
+                continue
+            speed = metrics["mb_s"]["median"]
+            iops = metrics["iops"]["median"]
+            bar = meter(speed, scale, bar_width, color, minimum=1)
+            value = f"{bar}  {format_number(speed, 1)} MB/s  ·  {format_iops(iops)} IOPS"
+            field(label, value, width, color)
 
 
 def result_value(summary, key, metric):
@@ -1407,38 +1384,18 @@ def sustained_edges(plan, traces):
 
 def print_speed_pairs(headings, rows, width, color):
     values = [speed for _, pair, _ in rows for speed in pair]
-    scale = max(speed or 0 for speed in values)
-    number_width = max(len(format_number(speed, 1)) for speed in values)
-    label_width = max(display_width(headings[0]), max(display_width(label) for label, _, _ in rows))
-    note_width = max(display_width(note) for _, _, note in rows)
-    border_width = 0 if color else 2
-    cell_room = (width - 6 - label_width - (2 + note_width if note_width else 0)) // 2
-    length = min(16, cell_room - number_width - border_width - 2)
-
-    def cell(speed, length):
-        bar = (meter(speed, scale, length, color, minimum=1) if speed is not None
-               else " " * (length + border_width))
-        return f"{bar}  {format_number(speed, 1):>{number_width}}"
-
-    if length >= 4:
-        cell_width = length + border_width + 2 + number_width
-        headers = [pad(headings[0], label_width), *(pad(label, cell_width) for label in headings[1:])]
-        if note_width:
-            headers.append("变化")
-        print(styled("  " + "  ".join(headers).rstrip(), BOLD + CYAN, color))
-        for label, pair, note in rows:
-            parts = [pad(label, label_width), *(cell(speed, length) for speed in pair), note]
-            print("  " + "  ".join(parts).rstrip())
-        return
-
-    part_width = max(display_width(label) for label in headings[1:])
-    length = min(16, max(1, width - 7 - part_width - number_width - border_width))
+    scale = max((speed or 0 for speed in values), default=0)
+    length = min(16, max(4, width - FIELD_WIDTH - 30))
     for label, pair, note in rows:
-        title = f"{label} · {note}" if note else label
-        print(styled(f"  {title}", BOLD + CYAN, color))
-        if any(speed is not None for speed in pair) or not note:
-            for part, speed in zip(headings[1:], pair):
-                print(f"    {pad(part, part_width)} {cell(speed, length)}")
+        print(styled(f"\n  {label}", BOLD + CYAN, color))
+        for part, speed in zip(headings[1:], pair):
+            if speed is None:
+                field(part, "样本不足", width, color)
+            else:
+                bar = meter(speed, scale, length, color, minimum=1)
+                field(part, f"{bar}  {format_number(speed, 1)} MB/s", width, color)
+        if note:
+            field("变化", note, width, color)
 
 
 def print_block_speeds(summary, width, color):
@@ -1466,30 +1423,18 @@ def print_sustained_speeds(edges, width, color):
     print_speed_pairs(("操作", "开头", "结尾"), rows, width, color)
 
 
-def format_latency(value):
-    return f"{format_number(value)} ms" if value is not None else "无有效样本"
-
-
 def print_database_results(summary, width, color):
-    tests = (("DB_MIX_READ", "混合读取", "完成", "p99_ms"), ("DB_MIX_WRITE", "混合写入", "完成", "p99_ms"),
-             ("DB_SYNC", "同步保存", "同步", "sync_p99_ms"))
-    rows = []
-    for key, label, metric, latency_key in tests:
-        speed = result_value(summary, key, "mb_s")
-        iops = result_value(summary, key, "iops")
+    tests = (("DB_MIX_READ", "混合读取"), ("DB_MIX_WRITE", "混合写入"), ("DB_SYNC", "同步写入"))
+    rows = [(key, label, result_value(summary, key, "mb_s"), result_value(summary, key, "iops"))
+            for key, label in tests]
+    scale = max((speed or 0 for _, _, speed, _ in rows), default=0)
+    length = min(16, max(4, width - FIELD_WIDTH - 38))
+    for key, label, speed, iops in rows:
         if speed is None or iops is None:
-            rows.append((label, None, ["无有效样本"]))
+            field(label, "无有效样本", width, color)
             continue
-        latency = format_latency(result_value(summary, key, latency_key))
-        parts = [f"{format_number(speed, 1)} MB/s", f"{iops:,.0f} 次/秒", f"{metric} P99 {latency}"]
-        rows.append((label, speed, parts))
-    scale = max(speed or 0 for _, speed, _ in rows)
-    text_width = max(display_width(" · ".join(parts)) for _, _, parts in rows)
-    length = min(16, max(1, width - FIELD_WIDTH - text_width - (2 if color else 4)))
-    for label, speed, parts in rows:
-        if speed is not None:
-            parts[0] = f"{meter(speed, scale, length, color, minimum=1)}  {parts[0]}"
-        field_parts(label, parts, width, color)
+        bar = meter(speed, scale, length, color, minimum=1)
+        field(label, f"{bar}  {format_number(speed, 1)} MB/s  ·  {format_iops(iops)} IOPS", width, color)
 
 
 def format_written(plan, written):
@@ -1546,12 +1491,12 @@ def require_matching_config(before, after):
 
 
 def compare_scores(before, after, labels):
-    result = {"title": "历史对比 · 相对变化", "headers": ["项目", "吞吐", "IOPS", "P99 延迟", "同步 P99"], "rows": []}
+    result = {"title": "历史对比 · 相对变化", "headers": ["项目", "吞吐", "IOPS"], "rows": []}
     for key, label in labels:
         if key not in before or key not in after:
             continue
         row = [label]
-        for metric in ("mb_s", "iops", "p99_ms", "sync_p99_ms"):
+        for metric in ("mb_s", "iops"):
             try:
                 base, current = (result_value(summary, key, metric) for summary in (before, after))
                 value = 100 * (current / base - 1) if base > 0 and current >= 0 else None
@@ -1566,9 +1511,8 @@ def print_comparison(changes):
     if not changes["rows"]:
         print("没有共同可比的项目。")
     else:
-        for label, speed, iops, p99, sync in changes["rows"]:
-            suffix = "" if sync == "—" else f" · 同步 P99 {sync}"
-            print(f"  {label}：吞吐 {speed} · IOPS {iops} · P99 {p99}{suffix}")
+        for label, speed, iops in changes["rows"]:
+            print(f"  {label}：吞吐 {speed} · IOPS {iops}")
 
 
 def recorded_plan(metadata):
@@ -1647,7 +1591,7 @@ def main():
         section(next(numbers), "数据库式读写与保存 · 4 KiB · 混合 70/30", color, spaced=not overview)
         print_database_results(summary, width, color)
     if "core" in groups and (args.details or args.repeats > 1):
-        section(next(numbers), "详细统计（P95 / P99 完成延迟，ms）", color)
+        section(next(numbers), "每轮吞吐与 IOPS 范围", color)
         print_details(summary, args.repeats)
     if changes:
         section(next(numbers), changes["title"], color)
