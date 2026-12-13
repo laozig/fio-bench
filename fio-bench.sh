@@ -1015,6 +1015,13 @@ def read_metrics(job, direction, label, case):
             "iops": data["iops"],
             "io_bytes": logical_bytes(job, direction, label),
         }
+        if case.group == "db":
+            percentiles = data["clat_ns"]["percentile"]
+            metrics["p99_ms"] = percentiles["99.000000"] / 1_000_000
+            if case.sync:
+                sync_percentiles = (job.get("sync") or {}).get("lat_ns", {}).get("percentile", {})
+                if "99.000000" in sync_percentiles:
+                    metrics["sync_p99_ms"] = sync_percentiles["99.000000"] / 1_000_000
         if not all(math.isfinite(value) and value >= 0 for value in metrics.values()):
             raise ValueError("统计值不是有效的非负数")
         return metrics
@@ -1329,28 +1336,53 @@ def print_details(summary, repeats):
 
 
 def print_report(summary, color, width):
-    columns = 4 if width >= 90 else 2 if width >= 50 else 1
+    columns = 4 if width >= 124 else 2 if width >= 58 else 1
     groups = [WORKLOADS[index:index + columns] for index in range(0, len(WORKLOADS), columns)]
-    label_width = 18
-    cell_width = max(12, (width - label_width - 3) // columns)
+    label_width = 10
+    cell_width = max(16, (width - label_width - columns - 1) // columns)
     for group in groups:
-        print()
-        heading = pad("FIO 测试", label_width) + "  " + " ".join(pad(item.title, cell_width) for item in group)
+        scales = [max((summary.get(workload.job_name(direction), {}).get("mb_s", {}).get("median") or 0
+                       for direction, _ in DIRECTIONS), default=0) for workload in group]
+        heading = pad("测试项目", label_width) + "│" + "│".join(pad(item.title, cell_width) for item in group)
         print(styled(heading.rstrip(), BOLD + CYAN, color))
         for direction, label in DIRECTIONS:
-            values = []
-            for workload in group:
+            values, bars = [], []
+            for workload, scale in zip(group, scales):
                 metrics = summary.get(workload.job_name(direction))
-                value = (f"{format_number(metrics['mb_s']['median'], 1)} / "
-                         f"{format_iops(metrics['iops']['median'])}" if metrics else "—")
+                if not metrics:
+                    values.append(pad("—", cell_width))
+                    bars.append(pad("", cell_width))
+                    continue
+                speed = metrics["mb_s"]["median"]
+                value = f"{format_number(speed, 1)} MB/s · {format_iops(metrics['iops']['median'])}"
                 values.append(pad(value, cell_width))
-            row = pad(f"{label.rstrip(':')} MB/s · IOPS", label_width) + "  " + " ".join(values)
-            print(styled(row.rstrip(), CYAN, color) if direction == "read" else row.rstrip())
+                length = min(12, max(5, cell_width - 3))
+                filled = min(length, round(length * speed / scale)) if speed and scale else 0
+                if color:
+                    low, high = workload.thresholds
+                    background, _ = COLORS[int(speed >= low) + int(speed >= high)]
+                    bar = swatch("█" * filled, background, color) + styled("░" * (length - filled), MUTED, color)
+                else:
+                    bar = "█" * filled + "░" * (length - filled)
+                bars.append(pad(bar, cell_width))
+            print(styled(pad(label.rstrip(":"), label_width) + "│" + "│".join(values), CYAN, color))
+            print(pad("", label_width) + "│" + "│".join(bars))
         print()
 
 
 def result_value(summary, key, metric):
     return summary.get(key, {}).get(metric, {}).get("median")
+
+
+def overview_group(label):
+    if label in {"系统", "系统状态", "进程", "区域设置"}:
+        return "系统信息"
+    if label in {"BIOS", "芯片组", "声卡", "网卡", "CPU", "CPU 状态", "CPU 缓存", "指令集",
+                 "显卡", "内存", "内存线索"}:
+        return "硬件信息"
+    if label in {"磁盘", "磁盘空间", "磁盘健康"}:
+        return "磁盘信息"
+    return "测试配置"
 
 
 def items_for(plan):
@@ -1388,17 +1420,26 @@ def sustained_edges(plan, traces):
 def print_speed_pairs(headings, rows, width, color):
     values = [speed for _, pair, _ in rows for speed in pair]
     scale = max((speed or 0 for speed in values), default=0)
-    length = min(16, max(4, width - FIELD_WIDTH - 30))
+    label_width = max(display_width(headings[0]), *(display_width(label) for label, _, _ in rows)) + 2
+    note_column = any(note for _, _, note in rows)
+    count = len(headings) - 1 + int(note_column)
+    cell_width = max(16, (width - label_width - count - 1) // count)
+    columns = [label_width] + [cell_width] * (len(headings) - 1) + ([max(12, cell_width - 4)] if note_column else [])
+    print(styled("│".join(pad(title, col) for title, col in zip(
+        [headings[0], *headings[1:], *( ["变化"] if note_column else [])], columns)), BOLD + CYAN, color))
     for label, pair, note in rows:
-        print(styled(f"\n  {label}", BOLD + CYAN, color))
-        for part, speed in zip(headings[1:], pair):
+        cells = [pad(label, label_width)]
+        for speed, cell in zip(pair, columns[1:]):
             if speed is None:
-                field(part, "样本不足", width, color)
+                value = "样本不足"
             else:
+                length = min(12, max(4, cell - 13))
                 bar = meter(speed, scale, length, color, minimum=1)
-                field(part, f"{bar}  {format_number(speed, 1)} MB/s", width, color)
-        if note:
-            field("变化", note, width, color)
+                value = f"{bar} {format_number(speed, 1)}"
+            cells.append(pad(value, cell))
+        if note_column:
+            cells.append(pad(note or "", columns[-1]))
+        print("│".join(cells).rstrip())
 
 
 def print_block_speeds(summary, width, color):
@@ -1428,16 +1469,22 @@ def print_sustained_speeds(edges, width, color):
 
 def print_database_results(summary, width, color):
     tests = (("DB_MIX_READ", "混合读取"), ("DB_MIX_WRITE", "混合写入"), ("DB_SYNC", "同步写入"))
-    rows = [(key, label, result_value(summary, key, "mb_s"), result_value(summary, key, "iops"))
-            for key, label in tests]
-    scale = max((speed or 0 for _, _, speed, _ in rows), default=0)
-    length = min(16, max(4, width - FIELD_WIDTH - 38))
-    for key, label, speed, iops in rows:
-        if speed is None or iops is None:
-            field(label, "无有效样本", width, color)
-            continue
-        bar = meter(speed, scale, length, color, minimum=1)
-        field(label, f"{bar}  {format_number(speed, 1)} MB/s  ·  {format_iops(iops)} IOPS", width, color)
+    rows = [(key, label, summary.get(key, {})) for key, label in tests]
+    scale = max((metrics.get("mb_s", {}).get("median", 0) for _, _, metrics in rows), default=0)
+    headings = ("测试项目", "吞吐 MB/s", "IOPS", "P99 完成 / 同步")
+    widths = (18, max(18, (width - 18 - 3 - 26 - 3) // 2), 12, 26)
+    print(styled("│".join(pad(title, col) for title, col in zip(headings, widths)), BOLD + CYAN, color))
+    for key, label, metrics in rows:
+        speed = metrics.get("mb_s", {}).get("median")
+        iops = metrics.get("iops", {}).get("median")
+        p99 = metrics.get("sync_p99_ms" if key == "DB_SYNC" else "p99_ms")
+        length = min(10, max(4, widths[1] - 8))
+        bar = meter(speed, scale, length, color, minimum=1) if speed is not None else "—"
+        speed_text = f"{bar} {format_number(speed, 1)}" if speed is not None else "—"
+        cells = (pad(label, widths[0]), pad(speed_text, widths[1]),
+                 pad(format_iops(iops) if iops is not None else "—", widths[2]),
+                 pad(f"{format_number(p99, 3)} ms" if p99 is not None else "—", widths[3]))
+        print("│".join(cells).rstrip())
 
 
 def format_written(plan, written):
@@ -1579,7 +1626,12 @@ def main():
     if overview:
         report_header(width, color)
         section("一", "设备与配置", color)
+        current_group = None
         for label, parts in overview:
+            group = overview_group(label)
+            if group != current_group:
+                print("\n" + styled("  " + group, BOLD, color))
+                current_group = group
             field_parts(label, parts, width, color)
     if "core" in groups:
         section(next(numbers), "FIO 读写测评", color)
