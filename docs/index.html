@@ -12,7 +12,7 @@
 </main>
 <script>
 const root=document.querySelector('#report');
-const REPORT_API='https://fio-api.456121212.xyz';
+const REPORT_APIS=['https://fio-api.456121212.xyz','https://fio-bench-report-api.laozig86.workers.dev'];
 const svgNS='http://www.w3.org/2000/svg';
 const profiles={quick:'快测',compare:'复测',sweep:'块大小扫描',sustained:'持续吞吐',db:'数据库 I/O',deep:'完整深测'};
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}
@@ -75,7 +75,8 @@ function renderReport(data,records){
  const actions=node('div',undefined,'report-actions'),copy=node('button','复制 NodeSeek 格式','copy-button');copy.type='button';copy.addEventListener('click',()=>copyMarkdown(data,records,copy));actions.append(copy);const wrap=node('div',undefined,'report-viewport');wrap.append(svg);root.replaceChildren(actions,wrap);
 }
 function render(data){if(!data||data.schema!==1||!data.metadata||!data.summary)throw Error('报告格式不受支持');renderReport(data,recordsFor(data))}
-async function loadHash(){const id=location.hash.slice(1);if(!id){root.replaceChildren(node('div','用测速命令生成报告后，打开终端输出的短链接查看完整结果。','panel empty'));return}if(!/^[0-9a-f]{32}$/.test(id)){root.replaceChildren(node('div','报告编号格式无效。','panel empty error'));return}try{const response=await fetch(`${REPORT_API}/api/reports/${id}`);if(!response.ok)throw Error(response.status===404?'报告不存在或已过期':'报告读取失败');render(await response.json())}catch(e){root.replaceChildren(node('div',`${e.message}。请稍后重试。`,'panel empty error'))}}
+async function fetchReport(id){let lastError;for(const api of REPORT_APIS){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),8000);try{const response=await fetch(`${api}/api/reports/${id}`,{cache:'no-store',signal:controller.signal});if(response.status===404)throw Error('报告不存在或已过期');if(!response.ok){lastError=Error(`报告接口返回 ${response.status}`);continue}return await response.json()}catch(error){if(error.message==='报告不存在或已过期')throw error;lastError=error}finally{clearTimeout(timer)}}if(lastError?.name==='AbortError')throw Error('报告接口连接超时');if(lastError instanceof TypeError)throw Error('无法连接报告接口，请检查网络后重试');throw lastError||Error('报告读取失败')}
+async function loadHash(){const id=location.hash.slice(1);if(!id){root.replaceChildren(node('div','用测速命令生成报告后，打开终端输出的短链接查看完整结果。','panel empty'));return}if(!/^[0-9a-f]{32}$/.test(id)){root.replaceChildren(node('div','报告编号格式无效。','panel empty error'));return}root.replaceChildren(node('div','正在连接报告服务…','panel empty'));try{render(await fetchReport(id))}catch(e){const message=node('div',`${e.message}。报告数据仍保存在服务端，可以稍后重试。`,'panel empty error'),retry=node('button','重试读取报告','copy-button');retry.type='button';retry.addEventListener('click',loadHash);root.replaceChildren(message,retry)}}
 loadHash();
 </script>
 </html>
