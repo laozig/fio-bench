@@ -763,7 +763,7 @@ def describe_environment(deep, details, width, color):
     memory = memory_status()
     memory_hints = memory_virtualization()
     if details:
-        section("一", "测试环境", color)
+        section("一", "设备环境", color)
         print(styled("  系统状态", BOLD, color))
         if distribution:
             field("操作系统", distribution, width, color)
@@ -891,7 +891,7 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
     io_mode = "libaio / Direct I/O"
     sync_mode = "psync / 缓冲写 + fdatasync" if any(case.sync for case in plan) else ""
     if details:
-        section("二", "磁盘与空间", color)
+        section("二", "磁盘与测试配置", color)
         field("测试设备", f"{source} · {filesystem}", width, color)
         for label, value in health_fields:
             field(label, value, width, color)
@@ -1624,13 +1624,22 @@ def main():
                                                               traces, written, elapsed)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
     groups = {case.group for case in plan}
-    numbers = iter("二三四五六七八" if overview else "三四五六七八")
-    if overview:
+    if args.profile == "deep" and overview:
         report_header(width, color)
-        section("一", "磁盘与测试配置", color)
-        current_group = None
         disk_labels = {"磁盘", "测试设备", "磁盘型号", "磁盘接口", "磁盘空间", "占用率", "磁盘健康",
                        "测试配置", "测试计划", "I/O 引擎", "同步写项", "限写预算"}
+        section("一", "设备环境", color)
+        current_group = None
+        for label, parts in overview:
+            if label in disk_labels:
+                continue
+            group = overview_group(label)
+            if group != current_group:
+                print("\n" + styled("  " + group, BOLD, color))
+                current_group = group
+            field_parts(label, parts, width, color)
+        section("二", "磁盘与测试配置", color)
+        current_group = None
         for label, parts in overview:
             if label not in disk_labels:
                 continue
@@ -1644,6 +1653,7 @@ def main():
                 field(label, f"{usage}  {percent:.0f}%", width, color, "")
             else:
                 field_parts(label, parts, width, color)
+    numbers = iter("三四五六七八" if overview else "一二三四五六")
     if "core" in groups:
         section(next(numbers), "FIO 读写测评", color)
         print_report(summary, color, width)
@@ -1662,17 +1672,6 @@ def main():
     if changes:
         section(next(numbers), changes["title"], color)
         print_comparison(changes)
-    if overview:
-        environment = [(label, parts) for label, parts in overview if label not in disk_labels]
-        if environment:
-            section(next(numbers), "设备环境", color, spaced=True)
-            current_group = None
-            for label, parts in environment:
-                group = overview_group(label)
-                if group != current_group:
-                    print("\n" + styled("  " + group, BOLD, color))
-                    current_group = group
-                field_parts(label, parts, width, color)
     rule(width, color)
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
