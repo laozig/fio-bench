@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-SCRIPT_VERSION = "v2026.12.13.2"
+SCRIPT_VERSION = "v2026.12.13.3"
 MIB = 1024 ** 2
 GIB = 1024 * MIB
 RESELECT_PROFILE = 75
@@ -50,7 +50,7 @@ MUTED = "\033[90m"
 STORAGE_BADGE = "\033[48;5;250m\033[30m"
 RESET = "\033[0m"
 ANSI_COLOR = re.compile(r"\033\[[0-9;]+m")
-FIELD_WIDTH = 12
+FIELD_WIDTH = 16
 TABLE_LABEL_WIDTH = 9
 TEMP_SUFFIX = "[a-z0-9_]" * 8
 TRACE_PREFIX = ".fio-bench.trace."
@@ -774,10 +774,59 @@ def describe_sysbench(available_threads, details, width, color):
     return overview
 
 
+def virtualization_label():
+    names = {
+        "docker": "Docker 容器", "podman": "Podman 容器", "lxc": "LXC 容器",
+        "lxc-libvirt": "LXC 容器", "openvz": "OpenVZ 容器",
+        "systemd-nspawn": "systemd-nspawn 容器", "wsl": "WSL",
+        "kvm": "KVM 虚拟机", "qemu": "QEMU 虚拟机", "vmware": "VMware 虚拟机",
+        "microsoft": "Hyper-V 虚拟机", "xen": "Xen 虚拟机",
+        "oracle": "VirtualBox 虚拟机", "bhyve": "bhyve 虚拟机",
+        "amazon": "Amazon EC2 虚拟机", "parallels": "Parallels 虚拟机",
+    }
+    container = device_label(read_text("/run/systemd/container") or os.environ.get("container", ""))
+    if container:
+        return names.get(container, f"{container} 容器")
+    if Path("/.dockerenv").exists():
+        return names["docker"]
+    if Path("/run/.containerenv").exists():
+        return names["podman"]
+    detector = shutil.which("systemd-detect-virt")
+    physical = False
+    if detector:
+        try:
+            probe = subprocess.run([detector], capture_output=True, text=True,
+                                   errors="replace", timeout=2, check=False)
+            kind = device_label(probe.stdout)
+            if probe.returncode == 0 and kind and kind != "none":
+                return names.get(kind, kind)
+            physical = probe.returncode == 1 and kind == "none" and not probe.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    release = os.uname().release.casefold()
+    if "microsoft" in release or "wsl" in release:
+        return names["wsl"]
+    if Path("/proc/vz").exists() and not Path("/proc/bc").exists():
+        return names["openvz"]
+    dmi = Path("/sys/class/dmi/id")
+    hardware = " ".join(read_text(dmi / item) for item in
+                        ("sys_vendor", "product_name", "board_vendor")).casefold()
+    for marker, kind in (("vmware", "vmware"), ("virtualbox", "oracle"), ("kvm", "kvm"),
+                         ("qemu", "qemu"), ("xen", "xen"), ("parallels", "parallels")):
+        if marker in hardware:
+            return names[kind]
+    if "microsoft corporation" in hardware and "virtual machine" in hardware:
+        return names["microsoft"]
+    if re.search(r"\bhypervisor\b", read_text("/proc/cpuinfo")):
+        return "虚拟机（类型未知）"
+    return "物理机" if physical else "未知（未取得可靠探测结果）"
+
+
 def describe_environment(deep, details, width, color):
     system = os.uname()
     distribution = distribution_name()
     kernel = f"{system.sysname} {system.release}"
+    virtualization = virtualization_label()
     uptime = uptime_label()
     load = ""
     with suppress(OSError):
@@ -795,9 +844,9 @@ def describe_environment(deep, details, width, color):
     if details:
         section("一", "设备环境", color)
         print(styled("  系统状态", BOLD, color))
-        if distribution:
-            field("操作系统", distribution, width, color)
-        field("系统内核", f"{kernel} · {system.machine}", width, color)
+        field("容器/虚拟化", virtualization, width, color)
+        field("架构", system.machine, width, color)
+        field_parts("操作系统/内核", [part for part in (distribution, kernel) if part], width, color)
         if uptime:
             field("运行时间", uptime, width, color)
         if load:
@@ -824,7 +873,8 @@ def describe_environment(deep, details, width, color):
         field_parts("内存", memory, width, color)
         field_parts("内存线索", memory_hints, width, color)
     status = [f"{label} {value}" for label, value in (("运行", uptime), ("负载", load)) if value]
-    system_rows = (("系统", [part for part in (distribution, kernel, system.machine) if part]),
+    system_rows = (("容器/虚拟化", [virtualization]), ("架构", [system.machine]),
+                   ("操作系统/内核", [part for part in (distribution, kernel) if part]),
                    ("系统状态", status), ("进程", processes), ("区域设置", region),
                    ("公网 IP", [public_ip] if public_ip else []),
                    ("BIOS", bios), ("网卡", models["网卡"][:1]))
@@ -1451,7 +1501,7 @@ def result_value(summary, key, metric):
 
 
 def overview_group(label):
-    if label in {"系统", "系统状态", "进程", "区域设置", "公网 IP"}:
+    if label in {"系统", "容器/虚拟化", "架构", "操作系统/内核", "系统状态", "进程", "区域设置", "公网 IP"}:
         return "系统信息"
     if label in {"BIOS", "芯片组", "声卡", "网卡", "CPU", "CPU 状态", "CPU 缓存", "指令集",
                  "显卡", "内存", "内存线索", "CPU 测速", "内存测速", "Sysbench"}:
