@@ -31,9 +31,9 @@ function markdownReport(data,records){
  const color=(value,code)=>`${esc}${code}m${value}${reset}`;
  const disk=rows.filter(row=>diskOverviewLabels.has(row.label));
  const env=rows.filter(row=>!diskOverviewLabels.has(row.label));
- const field=row=>`${color(`${row.label}：`,'36')}${color((row.values||[]).join(' · ')||'—','32')}`;
+ const field=row=>`${color(`${row.label}：`,'96')}${color((row.values||[]).join(' · ')||'—','92')}`;
  const padWidth=(value,width)=>{const text=String(value),visible=[...text].reduce((n,ch)=>n+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch)?2:1),0);return text+' '.repeat(Math.max(0,width-visible))};
- const line='─'.repeat(88),out=['```ansi',line,
+ const line='─'.repeat(78),out=['```ansi',line,
   color('FIO 磁盘性能报告', '1;36'),
   'https://github.com/laozig/fio-bench',
   'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)',
@@ -44,12 +44,12 @@ function markdownReport(data,records){
  for(const row of disk)out.push(field(row));
  const workloads=m.workloads_in_order||[];
  if(workloads.length){
-  out.push('',color('二、FIO 读写测评','1;36'));
-  const labelWidth=8,cellWidth=20;
-  out.push(`${color(padWidth('测试项目',labelWidth),'36')}│${workloads.map(w=>color(padWidth(w.title,cellWidth),'36')).join('│')}`);
+  out.push('',color('二、FIO 读写测评 · 每格 MB/s / IOPS','1;36'));
+  const labelWidth=8,cellWidth=16;
+  out.push(`${color(padWidth('测试项目',labelWidth),'96')}│${workloads.map(w=>color(padWidth(w.title,cellWidth),'96')).join('│')}`);
   for(const [direction,label] of [['READ','读取'],['WRITE','写入']]){
-   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return padWidth('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=padWidth(`${fmt(speed,1)} MB/s · ${fmtIops(metric.iops?.median)} IOPS`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;30;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
-   out.push(`${color(padWidth(label,labelWidth),'36')}│${cells.join('│')}`)
+   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return padWidth('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=padWidth(`${fmt(speed,speed<100?1:0)}MB/s ${fmtIops(metric.iops?.median)}`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;37;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
+   out.push(`${color(padWidth(label,labelWidth),'96')}│${cells.join('│')}`)
   }
  }
  const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
