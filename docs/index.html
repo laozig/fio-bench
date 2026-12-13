@@ -2,7 +2,40 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>fio 磁盘测速</title>
-<h1>网页报告已停用</h1>
-<p>测速结果只在终端显示，不再生成网页报告链接。</p>
+<meta name="color-scheme" content="dark light">
+<title>FIO 磁盘性能报告</title>
+<style>
+:root{font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:#e5edf7;background:#0b1220}*{box-sizing:border-box}body{margin:0;padding:32px 16px 64px}.page{max-width:980px;margin:auto}header,.card{background:#111c2e;border:1px solid #26364d;border-radius:16px;padding:24px;margin-bottom:18px}h1{font-size:clamp(1.6rem,4vw,2.3rem);margin:0 0 6px}h2{font-size:1.15rem;margin:0 0 16px}p{color:#a9bad0;margin:8px 0}a{color:#78c4ff}button,.file-button{display:inline-block;border:1px solid #3e5878;border-radius:9px;background:#1a2b43;color:#e5edf7;padding:10px 14px;font:inherit;cursor:pointer;text-decoration:none}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.item{padding:12px;background:#0b1525;border-radius:10px;min-width:0}.item b{display:block;color:#94a9c2;font-size:.83rem;margin-bottom:4px}.item span{overflow-wrap:anywhere}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:10px 12px;border-bottom:1px solid #26364d}th:first-child,td:first-child{text-align:left}th{color:#9fb3cb;font-weight:600}td:first-child{font-weight:600}.empty{padding:48px 24px;text-align:center}.muted{color:#9fb0c6;font-size:.92rem}input[type=file]{position:absolute;width:1px;height:1px;opacity:0}@media(max-width:560px){body{padding:16px 10px 40px}header,.card{padding:17px;border-radius:12px}th,td{padding:8px}}
+</style>
+<main class="page">
+  <header>
+    <h1>FIO 磁盘性能报告</h1>
+    <p id="subtitle">打开分享链接或选择 JSON 报告文件查看测试结果。</p>
+    <div class="actions">
+      <label class="file-button" for="file">打开 JSON 报告</label><input id="file" type="file" accept="application/json,.json">
+      <a class="file-button" href="https://github.com/laozig/fio-bench">fio-bench 项目</a>
+    </div>
+  </header>
+  <div id="report"></div>
+</main>
+<script>
+const root=document.querySelector('#report');
+function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}
+function section(title){const card=node('section',undefined,'card');card.append(node('h2',title));root.append(card);return card}
+function render(data){
+  if(!data||data.schema!==1||!data.metadata||!data.summary)throw Error('报告格式不受支持');
+  root.replaceChildren();const meta=data.metadata;
+  const profile={quick:'快测',compare:'复测',sweep:'块大小扫描',sustained:'持续吞吐',db:'数据库 I/O',deep:'完整深测'}[meta.profile]||meta.profile;
+  const date=new Date(data.generated_at);document.querySelector('#subtitle').textContent=`${Number.isNaN(date.getTime())?'':date.toLocaleString()} · ${profile} · fio ${meta.fio_version||'版本未知'}`;
+  if(data.overview?.length){const card=section('设备与测试环境'),grid=node('div',undefined,'grid');for(const row of data.overview){const item=node('div',undefined,'item');item.append(node('b',row.label),node('span',(row.values||[]).join(' · ')));grid.append(item)}card.append(grid)}
+  const config=section('测试配置'),grid=node('div',undefined,'grid');const entries=[['测试档位',profile],['测试文件',`${(meta.size_bytes/1073741824).toFixed(2)} GiB`],['测试时长',`${meta.runtime_seconds} 秒 / 项`],['重复轮数',String(meta.repeats)],['I/O 引擎',`${meta.ioengine||'未知'}${meta.direct?' · Direct I/O':''}`],['逻辑写入',`${(data.logical_bytes_written/1073741824).toFixed(2)} GiB`],['总耗时',`${data.elapsed_seconds} 秒`]];for(const [k,v] of entries){const item=node('div',undefined,'item');item.append(node('b',k),node('span',v));grid.append(item)}config.append(grid);
+  const card=section('测试结果'),wrap=node('div',undefined,'table-wrap'),table=node('table'),thead=node('thead'),tr=node('tr');for(const h of ['测试项目','吞吐 MB/s','IOPS','P95 ms','P99 ms','同步 P99 ms'])tr.append(node('th',h));thead.append(tr);table.append(thead);const body=node('tbody');
+  const tests=meta.tests||[];const labels={};for(const test of tests){for(const dir of (test.rw==='randrw'?['READ','WRITE']:[test.rw.toUpperCase().replace('RAND','')])){const key=test.rw==='randrw'?`${test.name}_${dir}`:test.name;labels[key]=`${test.title}${test.rw==='randrw'?' · '+(dir==='READ'?'读':'写'):''}`}}
+  for(const [key,metrics] of Object.entries(data.summary)){const row=node('tr');row.append(node('td',labels[key]||key));for(const metric of ['mb_s','iops','p95_ms','p99_ms','sync_p99_ms']){const value=metrics[metric]?.median;row.append(node('td',value===undefined?'—':Number(value).toLocaleString(undefined,{maximumFractionDigits:3})))}body.append(row)}table.append(body);wrap.append(table);card.append(wrap);
+  const actions=node('div',undefined,'actions'),download=node('a','下载 JSON 报告','file-button'),blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});download.href=URL.createObjectURL(blob);download.download='fio-bench-report.json';actions.append(download);card.append(actions);
+}
+async function loadHash(){if(!location.hash.slice(1))return;try{const encoded=location.hash.slice(1).replace(/-/g,'+').replace(/_/g,'/');const raw=Uint8Array.from(atob(encoded+'='.repeat((4-encoded.length%4)%4)),c=>c.charCodeAt(0));const stream=new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate'));render(JSON.parse(await new Response(stream).text()))}catch(e){root.replaceChildren(node('p','无法读取分享链接中的报告，请选择 JSON 文件。','muted'))}}
+document.querySelector('#file').addEventListener('change',async e=>{const file=e.target.files?.[0];if(!file)return;try{render(JSON.parse(await file.text()))}catch(err){root.replaceChildren(node('p',`读取失败：${err.message}`,'muted'))}});
+loadHash();
+</script>
 </html>

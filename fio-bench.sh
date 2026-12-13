@@ -22,6 +22,8 @@ import sys
 import tempfile
 import termios
 import time
+import base64
+import zlib
 import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -146,6 +148,7 @@ def parse_args():
                         help="重复该档位的所有测试（默认 1；用 3 做复测）")
     parser.add_argument("--details", action="store_true", help="在主表之后显示 P95/P99 延迟详情")
     parser.add_argument("--health", action="store_true", help="额外显示 SMART 探测状态（可见指标默认显示）")
+    parser.add_argument("--no-web-report", action="store_true", help="不生成网页报告链接和 JSON 文件")
     parser.add_argument("--write-budget", type=parse_size, metavar="SIZE", help="逻辑写入总预算，含预写；限写项不预热")
     parser.add_argument("--baseline", type=Path, metavar="REPORT", help="与旧的归档目录或 summary.json 对比")
     parser.add_argument("--diff", type=Path, nargs=2, metavar=("BEFORE", "AFTER"), help="比较两个旧报告，不运行 fio")
@@ -303,7 +306,7 @@ def report_header(width, color):
     if display_width(label) > width:
         label = f"{stamp} UTC+8"
     revision = os.environ.get("FIO_BENCH_REVISION", "")
-    version = f"版本 {revision[:7]}" if re.fullmatch(r"[0-9a-f]{40}", revision) else "本地脚本"
+    version = f"版本 {revision[:7]}" if re.fullmatch(r"(?:[0-9a-f]{40}|main)", revision) else "本地脚本"
     heading = f"{label} · {version}"
     print()
     rule(width, color)
@@ -790,9 +793,6 @@ def describe_environment(deep, details, width, color):
             field("显卡" if index == 0 else "", gpu, width, color)
         field_parts("内存", memory, width, color)
         field_parts("内存线索", memory_hints, width, color)
-    if not deep:
-        return []
-
     status = [f"{label} {value}" for label, value in (("运行", uptime), ("负载", load)) if value]
     system_rows = (("系统", [part for part in (distribution, kernel, system.machine) if part]),
                    ("系统状态", status), ("进程", processes), ("区域设置", region),
@@ -803,7 +803,8 @@ def describe_environment(deep, details, width, color):
     if models["显卡"]:
         overview.append(("显卡", models["显卡"][:1]))
     overview.extend((("内存", memory), ("内存线索", memory_hints)))
-    overview.extend(describe_sysbench(cpu_threads, details, width, color))
+    if deep:
+        overview.extend(describe_sysbench(cpu_threads, details, width, color))
     return overview
 
 
@@ -913,8 +914,6 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
             field("同步写项", sync_mode, width, color)
         if args.write_budget is not None:
             field("限写预算", format_size(args.write_budget), width, color)
-    if args.profile != "deep":
-        return []
     device = [f"{source} · {filesystem}", *(health[key] for key in ("model", "interface") if health.get(key))]
     space = [f"总计 {format_size(disk.total)}", f"已用 {format_size(disk.used)} ({percent:.0f}%)",
              f"可用 {format_size(free)}"]
@@ -1271,6 +1270,26 @@ def summarize(samples):
     return summary
 
 
+def export_report(args, version, plan, overview, summary, traces, written, elapsed):
+    report = {
+        "schema": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "metadata": make_metadata(args, version, plan),
+        "overview": [{"label": label, "values": parts} for label, parts in overview],
+        "summary": summary,
+        "traces": traces,
+        "logical_bytes_written": written,
+        "elapsed_seconds": round(elapsed, 3),
+    }
+    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    path = Path.cwd() / f"fio-bench-report-{stamp}.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    packed = base64.urlsafe_b64encode(zlib.compress(json.dumps(report, ensure_ascii=False,
+                                                               separators=(",", ":")).encode(), 9)).decode().rstrip("=")
+    url = "https://laozig.github.io/fio-bench/#" + packed
+    return path, url
+
+
 def format_iops(value):
     if value < 1_000:
         return f"{value:.0f}"
@@ -1592,6 +1611,8 @@ def main():
                 print("\r\033[2K", end="", flush=True)
         elapsed = time.monotonic() - started
     summary = summarize(samples)
+    exported = None if args.no_web_report else export_report(args, version, plan, overview, summary,
+                                                              traces, written, elapsed)
     changes = compare_scores(baseline[1]["summary"], summary, items_for(plan)) if baseline else None
     groups = {case.group for case in plan}
     numbers = iter("二三四五六七八" if overview else "三四五六七八")
@@ -1622,6 +1643,10 @@ def main():
     print(f"{styled('测试完成', BOLD + GREEN, color)}  ·  {len(plan) * args.repeats} 项  ·  {elapsed:.1f} 秒（含预写）")
     field("逻辑写入", format_written(plan, written), width, color)
     print_timings(elapsed, prepare_time, testing_time, width, color)
+    if exported:
+        path, url = exported
+        print(f"\nJSON 报告：{path}")
+        print(f"网页报告：{url}")
 
 
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
