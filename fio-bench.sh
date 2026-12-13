@@ -1304,7 +1304,7 @@ def export_report(args, version, plan, overview, summary, traces, written, elaps
         report_id = result.get("id", "")
         if not re.fullmatch(r"[0-9a-f]{32}", report_id):
             raise BenchError("报告服务返回了无效编号")
-        return "https://laozig.github.io/fio-bench/#" + report_id, None
+        return f"https://laozig.github.io/fio-bench/?v={report_id}#{report_id}", None
     except (OSError, subprocess.TimeoutExpired, ValueError, BenchError) as error:
         return None, str(error)
 
