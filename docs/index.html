@@ -32,24 +32,23 @@ function markdownReport(data,records){
  const disk=rows.filter(row=>diskOverviewLabels.has(row.label));
  const env=rows.filter(row=>!diskOverviewLabels.has(row.label));
  const field=row=>`${color(`${row.label}：`,'96')}${color((row.values||[]).join(' · ')||'—','92')}`;
- const padWidth=(value,width)=>{const text=String(value),visible=[...text].reduce((n,ch)=>n+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch)?2:1),0);return text+' '.repeat(Math.max(0,width-visible))};
- const line='─'.repeat(78),out=['```ansi',line,
-  color('FIO 磁盘性能报告', '1;36'),
-  'https://github.com/laozig/fio-bench',
-  'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)',
-  `${stamp} 北京时间 · 版本 ${m.revision||'main'} · ${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 未知'}`,
-  line,color('一、设备与配置','1;36')];
+ const visibleWidth=value=>[...String(value)].reduce((n,ch)=>n+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch)?2:1),0);
+ const padWidth=(value,width)=>{const text=String(value);return text+' '.repeat(Math.max(0,width-visibleWidth(text)))};
+ const center=(value,width=78)=>' '.repeat(Math.max(0,Math.floor((width-visibleWidth(value))/2)))+value;
+ const line='+'.repeat(78),ip=rows.find(row=>row.label==='公网 IP')?.values?.[0],title=ip?`FIO 磁盘性能报告：${ip}`:'FIO 磁盘性能报告';
+ const out=['```ansi',line,color(center(title),'1;36'),color(center('https://github.com/laozig/fio-bench'),'4;92'),center('bash <(curl -fsSL https://laozig.github.io/fio-bench/run)'),center(`${stamp} 北京时间 · 版本 ${m.revision||'main'}`),center(`${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 未知'} · ${m.repeats} 轮`),line,color('一、设备与配置','1;36')];
  for(const row of env)out.push(field(row));
  out.push('',color('磁盘与测试配置','1;36'));
  for(const row of disk)out.push(field(row));
  const workloads=m.workloads_in_order||[];
  if(workloads.length){
-  out.push('',color('二、FIO 读写测评 · 每格 MB/s / IOPS','1;36'));
-  const labelWidth=8,cellWidth=16;
-  out.push(`${color(padWidth('测试项目',labelWidth),'96')}│${workloads.map(w=>color(padWidth(w.title,cellWidth),'96')).join('│')}`);
-  for(const [direction,label] of [['READ','读取'],['WRITE','写入']]){
-   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return padWidth('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=padWidth(`${fmt(speed,speed<100?1:0)}MB/s ${fmtIops(metric.iops?.median)}`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;37;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
-   out.push(`${color(padWidth(label,labelWidth),'96')}│${cells.join('│')}`)
+  out.push('',color('二、FIO 读写测评（MB/s · IOPS）','1;36'));
+  const labelWidth=8;
+  const groups=workloads.map(w=>`${color(padWidth(w.title,10),'96')} ${color('IOPS','96')}`);
+  out.push(`${color(padWidth('FIO 测试',labelWidth),'96')}${groups.map((value,index)=>`${index?' || ':''}${value}`).join('')}`);
+  for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']]){
+   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return '—';const speed=Number(metric.mb_s?.median)||0,thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;37;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1',fg=speed>=(thresholds[1]||Infinity)?'92':speed>=(thresholds[0]||Infinity)?'93':'91',throughput=padWidth(`${fmt(speed,speed<100?1:0)}MB/s`,10),iops=padWidth(fmtIops(metric.iops?.median),4);return `${color(throughput,level)} ${color(iops,fg)}`});
+   out.push(`${color(padWidth(label,labelWidth),'96')}${cells.map((value,index)=>`${index?' || ':''}${value}`).join('')}`)
   }
  }
  const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
@@ -77,8 +76,8 @@ function renderReport(data,records){
  const width=1120,svg=svgEl('svg',{viewBox:`0 0 ${width} 200`,'aria-label':'FIO 磁盘性能报告',role:'img',class:'report-svg'});let y=48;
  const rule=()=>{svg.append(svgEl('line',{x1:42,y1:y,x2:width-42,y2:y,class:'rule'}));y+=25};
  const heading=title=>{y+=16;svgText(svg,48,y,title,'section-title');y+=14;rule()};
- svgText(svg,width/2,y,'FIO 磁盘性能报告','title',{ 'text-anchor':'middle'});
- const m=data.metadata,stamp=reportDate(data.generated_at);
+ const m=data.metadata,stamp=reportDate(data.generated_at),publicIp=(data.overview||[]).find(row=>row.label==='公网 IP')?.values?.[0];
+ svgText(svg,width/2,y,publicIp?`FIO 磁盘性能报告：${publicIp}`:'FIO 磁盘性能报告','title',{ 'text-anchor':'middle'});
  y+=21;svgText(svg,width/2,y,'https://github.com/laozig/fio-bench','sub',{ 'text-anchor':'middle'});
  y+=19;svgText(svg,width/2,y,'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)','sub',{ 'text-anchor':'middle'});
  y+=19;svgText(svg,width/2,y,`${stamp} 北京时间 · 版本 ${m.revision||'main'}`,'sub',{ 'text-anchor':'middle'});

@@ -7,6 +7,7 @@ fi
 exec python3 - "${0##*/}" "$@" <<'PYTHON'
 import argparse
 import fcntl
+import ipaddress
 import json
 import locale
 import math
@@ -698,6 +699,28 @@ def memory_virtualization():
     return ["气球驱动可见" if balloon else "未见气球驱动", ksm]
 
 
+def masked_public_ip():
+    curl = shutil.which("curl")
+    if not curl:
+        return None
+    try:
+        result = subprocess.run(
+            [curl, "-q", "-fsS", "--connect-timeout", "1", "--max-time", "3",
+             "https://api64.ipify.org"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=3.5,
+        )
+        if result.returncode:
+            return None
+        address = ipaddress.ip_address(result.stdout.decode("ascii", errors="ignore").strip())
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if address.version == 4:
+        octets = str(address).split(".")
+        return f"{octets[0]}.{octets[1]}.*.*"
+    hextets = [f"{int(part, 16):x}" for part in address.exploded.split(":")]
+    return ":".join(hextets[:3] + ["*"] * 5)
+
+
 def sysbench_memory(tool, operation):
     command = [tool, "memory", "--threads=1", "--time=2", "--memory-block-size=1M", "--memory-total-size=1G",
                "--memory-access-mode=seq", f"--memory-oper={operation}", "run"]
@@ -755,6 +778,7 @@ def describe_environment(deep, details, width, color):
         load = ", ".join(f"{average:.2f}" for average in os.getloadavg())
     processes = process_status()
     region = regional_settings()
+    public_ip = masked_public_ip()
     models = pci_models()
     dmi = Path("/sys/class/dmi/id")
     bios_vendor, bios_version = (device_label(read_text(dmi / name)) for name in ("bios_vendor", "bios_version"))
@@ -774,6 +798,8 @@ def describe_environment(deep, details, width, color):
             field("负载", load, width, color)
         field_parts("进程", processes, width, color)
         field_parts("区域设置", region, width, color)
+        if public_ip:
+            field("公网 IP", public_ip, width, color)
 
         if bios or any(models[label] for label in ("芯片组", "声卡", "网卡")):
             print("\n" + styled("  主板与外设", BOLD, color))
@@ -794,6 +820,7 @@ def describe_environment(deep, details, width, color):
     status = [f"{label} {value}" for label, value in (("运行", uptime), ("负载", load)) if value]
     system_rows = (("系统", [part for part in (distribution, kernel, system.machine) if part]),
                    ("系统状态", status), ("进程", processes), ("区域设置", region),
+                   ("公网 IP", [public_ip] if public_ip else []),
                    ("BIOS", bios), ("网卡", models["网卡"][:1]))
     overview = [(label, parts) for label, parts in system_rows if parts]
     overview.append(("CPU", [model, topology]))
