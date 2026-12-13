@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+SCRIPT_VERSION = "v2026.12.13.1"
 MIB = 1024 ** 2
 GIB = 1024 * MIB
 RESELECT_PROFILE = 75
@@ -304,8 +305,10 @@ def report_header(width, color):
     label = f"{stamp} 北京时间"
     if display_width(label) > width:
         label = f"{stamp} UTC+8"
-    revision = os.environ.get("FIO_BENCH_REVISION", "")
-    version = f"版本 {revision[:7]}" if re.fullmatch(r"(?:[0-9a-f]{40}|main)", revision) else "本地脚本"
+    digest = os.environ.get("FIO_BENCH_SCRIPT_SHA256", "")
+    version = f"版本 {SCRIPT_VERSION}"
+    if re.fullmatch(r"[0-9a-f]{64}", digest):
+        version += f" / {digest[:8]}"
     heading = f"{label} · {version}"
     print()
     rule(width, color)
@@ -961,6 +964,8 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
 
 def make_metadata(args, version, plan):
     return {
+        "script_version": SCRIPT_VERSION,
+        "script_sha256": os.environ.get("FIO_BENCH_SCRIPT_SHA256", ""),
         "revision": os.environ.get("FIO_BENCH_REVISION", "本地脚本"),
         "fio_version": version,
         "profile": args.profile,
@@ -1404,7 +1409,7 @@ def result_value(summary, key, metric):
 
 
 def overview_group(label):
-    if label in {"系统", "系统状态", "进程", "区域设置"}:
+    if label in {"系统", "系统状态", "进程", "区域设置", "公网 IP"}:
         return "系统信息"
     if label in {"BIOS", "芯片组", "声卡", "网卡", "CPU", "CPU 状态", "CPU 缓存", "指令集",
                  "显卡", "内存", "内存线索", "CPU 测速", "内存测速"}:

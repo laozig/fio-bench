@@ -71,7 +71,9 @@
     }
 
     fetch_payload() {
-        payload=$(curl -q -fsSL "https://raw.githubusercontent.com/laozig/fio-bench/$revision/fio-bench.sh")
+        payload=$(curl -q -fsSL "https://raw.githubusercontent.com/laozig/fio-bench/$revision/fio-bench.sh") || return "$?"
+        script_sha256=$(printf '%s' "$payload" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return "$?"
+        export FIO_BENCH_SCRIPT_SHA256="$script_sha256"
     }
 
     offer_sysbench_install() {
