@@ -32,8 +32,12 @@ function renderReport(data,records){
  const heading=title=>{y+=16;svgText(svg,48,y,title,'section-title');y+=14;rule()};
  svgText(svg,48,y,'FIO 磁盘性能报告','title');
  const date=new Date(data.generated_at),m=data.metadata;
- y+=28;svgText(svg,48,y,`${Number.isNaN(date.getTime())?'':date.toLocaleString()} · ${profiles[m.profile]||m.profile} · fio ${m.fio_version||'版本未知'}`,'sub');
- y+=22;svgText(svg,48,y,`测试配置：${m.repeats} 轮 · ${m.ioengine}${m.direct?' / Direct I/O':''} · ${(m.tests||[]).length} 项测试`,'sub');y+=14;rule();
+ const dateParts=Number.isNaN(date.getTime())?{}:Object.fromEntries(new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(date).map(part=>[part.type,part.value]));
+ const stamp=dateParts.year?`${dateParts.year}-${dateParts.month}-${dateParts.day} ${dateParts.hour}:${dateParts.minute}:${dateParts.second}`:'';
+ y+=21;svgText(svg,48,y,'https://github.com/laozig/fio-bench','sub');
+ y+=19;svgText(svg,48,y,'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)','sub');
+ y+=19;svgText(svg,48,y,`${stamp} 北京时间 · 版本 ${m.revision||'main'}`,'sub');
+ y+=19;svgText(svg,48,y,`${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 版本未知'} · ${m.repeats} 轮 · ${m.ioengine}${m.direct?' / Direct I/O':''} · ${(m.tests||[]).length} 项测试`,'sub');y+=12;rule();
  heading('一、设备环境');
  let currentGroup='';const groups={系统:'系统信息','系统状态':'系统信息',进程:'系统信息',区域设置:'系统信息',BIOS:'硬件信息',芯片组:'硬件信息',声卡:'硬件信息',网卡:'硬件信息',CPU:'硬件信息','CPU 状态':'硬件信息','CPU 缓存':'硬件信息',指令集:'硬件信息',显卡:'硬件信息',内存:'硬件信息','内存线索':'硬件信息','CPU 测速':'硬件信息','内存测速':'硬件信息',磁盘:'磁盘信息','测试设备':'磁盘信息','磁盘型号':'磁盘信息','磁盘接口':'磁盘信息','磁盘空间':'磁盘信息',占用率:'磁盘信息','磁盘健康':'磁盘信息','测试配置':'测试配置','测试计划':'测试配置','I/O 引擎':'测试配置'};
  const diskLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);

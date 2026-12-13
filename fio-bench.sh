@@ -934,6 +934,7 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
 
 def make_metadata(args, version, plan):
     return {
+        "revision": os.environ.get("FIO_BENCH_REVISION", "本地脚本"),
         "fio_version": version,
         "profile": args.profile,
         "size_bytes": args.size,
