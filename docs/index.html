@@ -32,6 +32,7 @@ function markdownReport(data,records){
  const disk=rows.filter(row=>diskOverviewLabels.has(row.label));
  const env=rows.filter(row=>!diskOverviewLabels.has(row.label));
  const field=row=>`${row.label}：${(row.values||[]).join(' · ')||'—'}`;
+ const padWidth=(value,width)=>{const text=String(value),visible=[...text].reduce((n,ch)=>n+(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(ch)?2:1),0);return text+' '.repeat(Math.max(0,width-visible))};
  const line='─'.repeat(88),out=[':::: tabs','::: tab-item 💽 磁盘性能报告','```ansi',line,
   color('FIO 磁盘性能报告', '1;36'),
   'https://github.com/laozig/fio-bench',
@@ -45,11 +46,10 @@ function markdownReport(data,records){
  if(workloads.length){
   out.push('', '二、FIO 读写测评');
   const labelWidth=8,cellWidth=20;
-  const pad=(value,width)=>String(value).padEnd(width,' ');
-  out.push(`${pad('测试项目',labelWidth)}│${workloads.map(w=>pad(w.title,cellWidth)).join('│')}`);
+  out.push(`${padWidth('测试项目',labelWidth)}│${workloads.map(w=>padWidth(w.title,cellWidth)).join('│')}`);
   for(const [direction,label] of [['READ','读取'],['WRITE','写入']]){
-   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return pad('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=pad(`${fmt(speed,1)} MB/s · ${fmtIops(metric.iops?.median)} IOPS`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;30;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
-   out.push(`${pad(label,labelWidth)}│${cells.join('│')}`)
+   const cells=workloads.map(w=>{const metric=data.summary[`${w.key}_${direction}`];if(!metric)return padWidth('—',cellWidth);const speed=Number(metric.mb_s?.median)||0,text=padWidth(`${fmt(speed,1)} MB/s · ${fmtIops(metric.iops?.median)} IOPS`,cellWidth),thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'42;30;1':speed>=(thresholds[0]||Infinity)?'43;30;1':'41;37;1';return color(text,level)});
+   out.push(`${padWidth(label,labelWidth)}│${cells.join('│')}`)
   }
  }
  const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
@@ -61,7 +61,7 @@ function markdownReport(data,records){
  const traces=Object.entries(data.traces||{}).filter(([key,value])=>key.startsWith('LONG_')&&Array.isArray(value)&&value.length);
  if(traces.length){out.push('', '四、持续读写 · 首尾平均 MB/s');for(const [key,series] of traces){const edge=traceEdges(series),start=edge?.[0],end=edge?.[1],change=start?(end/start-1)*100:0;out.push(`${key.endsWith('READ')?'读取':'写入'}：开头 ${fmt(start,1)} · 结尾 ${fmt(end,1)} · ${start===undefined?'—':`${change>=0?'上升':'下降'} ${Math.abs(change).toFixed(1)}%`}`)}}
  const db=records.filter(r=>r.key.startsWith('DB_'));
- if(db.length){out.push('', '五、数据库式读写与保存 · 4 KiB · 混合 70/30','测试项目       吞吐 MB/s       IOPS       P99');for(const r of db){const label=r.key==='DB_SYNC'?'同步写入':r.key.endsWith('READ')?'混合读取':'混合写入',p99=r.key==='DB_SYNC'?r.metrics.sync_p99_ms?.median:r.metrics.p99_ms?.median;out.push(`${label.padEnd(14)} ${fmt(r.metrics.mb_s?.median,2).padStart(10)} ${fmtIops(r.metrics.iops?.median).padStart(12)} ${fmt(p99,3).padStart(11)} ms`)}}
+ if(db.length){out.push('', '五、数据库式读写与保存 · 4 KiB · 混合 70/30','测试项目       吞吐 MB/s       IOPS       P99');for(const r of db){const label=r.key==='DB_SYNC'?'同步写入':r.key.endsWith('READ')?'混合读取':'混合写入',p99=r.key==='DB_SYNC'?r.metrics.sync_p99_ms?.median:r.metrics.p99_ms?.median;out.push(`${padWidth(label,14)} ${fmt(r.metrics.mb_s?.median,2).padStart(10)} ${fmtIops(r.metrics.iops?.median).padStart(12)} ${fmt(p99,3).padStart(11)} ms`)}}
  const coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`]));
  const other=records.filter(r=>!coreKeys.has(r.key)&&!r.key.startsWith('SWEEP')&&!r.key.startsWith('DB_')&&!r.key.startsWith('LONG_'));
  if(other.length){out.push('', '六、其他磁盘测试');for(const r of other)out.push(`${r.label}：${fmt(r.metrics.mb_s?.median,2)} MB/s · ${fmtIops(r.metrics.iops?.median)} IOPS`)}
