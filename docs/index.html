@@ -40,7 +40,7 @@ function renderReport(data,records){
  let sectionNumber=2;heading(`${sectionNumber++}、FIO 读写测评`);
  const workloads=m.workloads_in_order||[],left=250,cellW=205;
  if(workloads.length){
-  svg.append(svgEl('rect',{x:42,y:y-19,width:width-84,height:36,rx:6,fill:'#17283d'}));svgText(svg,54,y+4,'测试项目','table-head');
+  svg.append(svgEl('rect',{x:42,y:y-19,width:width-84,height:36,rx:6,fill:'#17283d'}));svgText(svg,54,y+4,'FIO 测试','table-head');
   workloads.forEach((w,i)=>{const x=left+i*cellW;svgText(svg,x,y+4,w.title,'table-head');svgText(svg,x+175,y+4,'IOPS','table-head',{ 'text-anchor':'end'})});
   y+=38;
   for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']]){
