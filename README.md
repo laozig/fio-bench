@@ -2,7 +2,7 @@
 
 在 Linux VPS、虚拟机或实体机上，用 `fio` 测量磁盘顺序读写、随机 I/O 和持续吞吐。默认只测试 **系统根文件系统 `/`**：使用临时普通文件，不直接写入裸设备。
 
-测试结束后显示彩色终端报告，并生成可分享的 **SVG 网页报告**。网页提供“复制 NodeSeek 格式”，可直接用于论坛发帖。报告 JSON 在内存中生成和上传，不保存到测速机器的本地磁盘。
+测试结束后显示彩色终端报告，并生成可分享的 **SVG 网页报告**。网页提供“复制 NodeSeek 格式”，可直接用于论坛发帖。报告 JSON 在内存中生成和上传，不保存到测速机器的本地磁盘。支持用 `--only` 按编号单独测试任意 FIO 项目，或在 `deep` 档位跨组任意组合。
 
 **第一次使用：安装依赖 → 运行一键命令 → 选择 `1` 快测 → 打开网页报告。**
 
@@ -97,6 +97,66 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run)
 | `db` | 4 KiB/Q8 混合读写 70/30，4 KiB/Q1 同步写入 | 1 GiB | 2 | 2 秒预热 + 15 秒统计 |
 
 数据库混合测试是一个 FIO 项目，会分别显示读取、写入成绩。因此 `db` 有 2 个测试项目、3 行结果。无需安装数据库。Sysbench 不计入 FIO 项数。
+
+### 单项测试与任意组合
+
+所有 FIO 测试项都可以通过 `--only` 单独运行，也可以组合运行。`--only` 只能选择当前 `--profile` 包含的项目；需要跨随机、顺序、块大小扫描、持续测试和数据库测试组合时，使用包含全部项目的 `deep` 档位。
+
+```bash
+# 查看深测全部可选项目
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile deep --list-tests
+
+# 单项：只测顺序 Q1 读取
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile deep --only S1_READ
+
+# 极简顺序读写：512 MiB 临时文件，1 MiB 顺序 Q1/Q8，每项 5 秒
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) \
+  --profile deep --only S1,S8 --size 512MiB --runtime 5 --ramp 0
+
+# 跨组组合：顺序 Q1、长测读取、数据库混合读写、同步写入
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) \
+  --profile deep --only S1,LONG_READ,DB_MIX,DB_SYNC \
+  --size 512MiB --runtime 5 --ramp 0
+```
+
+完整编号如下：
+
+| 编号 | 测试内容 | 可选方向 | 所在档位 |
+| --- | --- | --- | --- |
+| `R1` | 4 KiB 随机 Q1 | 读取、写入 | `quick`、`compare`、`deep` |
+| `R32` | 4 KiB 随机 Q32 | 读取、写入 | `quick`、`compare`、`deep` |
+| `S1` | 1 MiB 顺序 Q1 | 读取、写入 | `quick`、`compare`、`deep` |
+| `S8` | 1 MiB 顺序 Q8 | 读取、写入 | `quick`、`compare`、`deep` |
+| `SWEEP4096` | 4 KiB 顺序 Q4 | 读取、写入 | `sweep`、`deep` |
+| `SWEEP16384` | 16 KiB 顺序 Q4 | 读取、写入 | `sweep`、`deep` |
+| `SWEEP65536` | 64 KiB 顺序 Q4 | 读取、写入 | `sweep`、`deep` |
+| `SWEEP262144` | 256 KiB 顺序 Q4 | 读取、写入 | `sweep`、`deep` |
+| `SWEEP1048576` | 1 MiB 顺序 Q4 | 读取、写入 | `sweep`、`deep` |
+| `LONG` | 1 MiB 顺序 Q8 持续读写 | 读取、写入 | `sustained`、`deep` |
+| `DB_MIX` | 4 KiB/Q8 混合读写 70/30 | 混合读写，作为一项运行 | `db`、`deep` |
+| `DB_SYNC` | 4 KiB/Q1 同步写入 | 仅写入 | `db`、`deep` |
+
+选择规则：
+
+- 使用基名会运行读写两个方向，例如 `--only R1` 等于 `--only R1_READ,R1_WRITE`。
+- 普通读写项目可加 `_READ` 或 `_WRITE` 只运行一个方向，例如 `S8_WRITE`、`LONG_READ`、`SWEEP65536_READ`。
+- `DB_MIX` 是一个混合读写 FIO 项目，不支持拆成 `DB_MIX_READ`；`DB_SYNC` 本身只有写入。
+- 多个编号用逗号连接，例如 `--only S1,R32_READ,DB_SYNC`。也可以重复传入 `--only`。
+- 结果按档位内置顺序生成，不受 `--only` 中编号的排列顺序影响。
+
+常用组合参考：
+
+| 目的 | 组合 |
+| --- | --- |
+| 快速比较顺序吞吐 | `--profile quick --only S1,S8` |
+| 查看队列深度影响 | `--profile quick --only S1_READ,S8_READ` |
+| 随机与顺序一起比较 | `--profile quick --only R1,R32,S1,S8` |
+| 扫描不同请求大小 | `--profile sweep --only SWEEP4096,SWEEP65536,SWEEP1048576` |
+| 查看长时间稳定性 | `--profile sustained --only LONG` |
+| 数据库混合与同步延迟 | `--profile db --only DB_MIX,DB_SYNC` |
+| 任意跨组组合 | `--profile deep --only ...` |
+
+`--only` 只过滤项目，不会绕过测试文件预写。所有选中的项目共用同一个 `--size` 临时文件，极简测试时应同时设置较小的 `--size`。自定义选测会在报告中标为“自选”，对比时应保持完全相同的 `--only`、文件大小、统计时间和轮数。
 
 ## 查看和分享报告
 
@@ -200,6 +260,12 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile compare --re
 # 自定义文件大小与每项统计时长
 bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile quick --size 2G --runtime 20
 
+# 只测全部 1 MiB 顺序读写，并把文件和预写降到 512 MiB
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile quick --only S1,S8 --size 512MiB --runtime 5
+
+# 列出当前档位的测试项编号
+bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --list-tests
+
 # 给深测设置 16 GiB 的逻辑写入预算，包含预写
 bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --profile deep --write-budget 16G
 
@@ -213,6 +279,8 @@ bash <(curl -fsSL https://laozig.github.io/fio-bench/run) --help
 | `--size SIZE` | 临时文件大小，如 `1G`、`512MiB`；按二进制单位解析，须为 1 MiB 的整数倍 |
 | `--runtime SEC` | 每项统计时间，正整数；深测时会覆盖各组原有时间 |
 | `--ramp SEC` | 每项预热时间，非负整数 |
+| `--only ITEMS` | 只运行当前档位中的指定项目，逗号分隔；基名运行读写，也可写 `S1_READ` 等单向项目 |
+| `--list-tests` | 列出当前 `--profile` 可选的测试项编号并退出 |
 | `--repeats N` | 重复全部 FIO 项目，默认 1；多轮主表显示中位数 |
 | `--details` | 显示每轮吞吐和 IOPS 的范围 |
 | `--health` | 额外显示 SMART 探测状态；已有可见健康指标默认显示 |

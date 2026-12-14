@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-SCRIPT_VERSION = "v2026.12.13.3"
+SCRIPT_VERSION = "v2026.12.14.1"
 MIB = 1024 ** 2
 GIB = 1024 * MIB
 RESELECT_PROFILE = 75
@@ -132,6 +132,18 @@ def parse_size(text):
     return size
 
 
+def parse_only(values):
+    selectors = []
+    for value in values or ():
+        for part in value.split(","):
+            selector = part.strip().upper()
+            if not selector:
+                raise BenchError("--only 不能包含空项目，请用逗号分隔测试项编号")
+            if selector not in selectors:
+                selectors.append(selector)
+    return selectors
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         prog=sys.argv[1],
@@ -145,6 +157,9 @@ def parse_args():
     parser.add_argument("--size", type=parse_size, metavar="SIZE", help="覆盖预设文件大小，例如 2G")
     parser.add_argument("--runtime", type=int, metavar="SEC", help="覆盖每项统计时间（秒，正整数）")
     parser.add_argument("--ramp", type=int, metavar="SEC", help="覆盖每项预热时间（秒，可为 0）")
+    parser.add_argument("--only", action="append", metavar="ITEMS",
+                        help="只运行指定测试项，逗号分隔；基名运行读写，也可写 S1_READ 等单向项目")
+    parser.add_argument("--list-tests", action="store_true", help="列出当前档位可选测试项并退出")
     parser.add_argument("--repeats", type=int, default=1, metavar="N",
                         help="重复该档位的所有测试（默认 1；用 3 做复测）")
     parser.add_argument("--details", action="store_true", help="显示每轮吞吐与 IOPS 范围")
@@ -157,6 +172,7 @@ def parse_args():
     parser.add_argument("--check-space", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(sys.argv[2:])
     args.runtime_override, args.ramp_override = args.runtime, args.ramp
+    args.only_items = parse_only(args.only)
     size, runtime, ramp = PRESETS[args.profile]
     args.size = size if args.size is None else args.size
     args.runtime = runtime if args.runtime is None else args.runtime
@@ -214,14 +230,62 @@ def build_plan(args):
         add("DB_SYNC", "db", "4 KiB 同步写", "write", 4096, 1, 15, 2, sync=True)
     if not cases:
         raise BenchError("当前档位没有可运行的项目")
+    selectors = getattr(args, "only_items", [])
+    if selectors:
+        available = {}
+        for case in cases:
+            names = [case.name]
+            if case.name.endswith(("_READ", "_WRITE")):
+                names.append(case.name.rsplit("_", 1)[0])
+            for name in names:
+                available.setdefault(name, set()).add(case.name)
+        unknown = [selector for selector in selectors if selector not in available]
+        if unknown:
+            choices = "、".join(sorted(available))
+            raise BenchError(f"--only 含当前档位不存在的项目：{'、'.join(unknown)}。可选：{choices}")
+        selected = set().union(*(available[selector] for selector in selectors))
+        cases = [case for case in cases if case.name in selected]
     if args.write_budget is not None:
         writers = [case for case in cases if "write" in case.directions]
+        if not writers:
+            raise BenchError("--write-budget 需要至少一个写入测试项目")
         allocation = (args.write_budget - args.size) // (args.repeats * len(writers))
         if allocation < max(case.block_size for case in writers):
             raise BenchError("写入预算太小：须覆盖预写和各轮写入项目的至少一个块")
         cases = [replace(case, limit=allocation // case.block_size * case.block_size, ramp=0)
                  if "write" in case.directions else case for case in cases]
     return cases
+
+
+def selected_workloads(plan):
+    selected = {case.name for case in plan if case.group == "core"}
+    return [workload for workload in WORKLOADS
+            if workload.job_name("read") in selected or workload.job_name("write") in selected]
+
+
+def selected_directions(plan, group):
+    return [(direction, label) for direction, label in DIRECTIONS
+            if any(case.group == group and direction in case.directions for case in plan)]
+
+
+def print_test_choices(args, plan):
+    print(f"{PROFILE_TITLES[args.profile]}（--profile {args.profile}）可选测试项：")
+    families = {}
+    for case in plan:
+        family = case.name.rsplit("_", 1)[0] if case.name.endswith(("_READ", "_WRITE")) else case.name
+        families.setdefault(family, []).append(case)
+    for family, cases in families.items():
+        directions = []
+        for case in cases:
+            for direction in case.directions:
+                if direction not in directions:
+                    directions.append(direction)
+        direction_text = "、".join("读取" if direction == "read" else "写入" for direction in directions)
+        print(f"  {family:<12} {cases[0].title:<16} {direction_text}")
+        variants = [case.name for case in cases if case.name != family]
+        if variants:
+            print(f"  {'':<12} 单向项目：{'、'.join(variants)}")
+    print("用 --only 选择基名可同时运行读写，例如 --only S1,S8；也可指定单项如 S1_READ。")
 
 
 def format_size(size):
@@ -1002,6 +1066,8 @@ def disk_properties(source):
 def describe_disk(args, source, filesystem, disk, health, version, plan, details, width, color):
     free = disk.free
     mode = PROFILE_TITLES[args.profile] + " " + args.profile.upper()
+    if args.only_items:
+        mode += f" · 自选 {len(plan)} 项"
     size = format_size(args.size)
     health_fields = health_rows(health, details=args.health)
     properties = disk_properties(source)
@@ -1054,6 +1120,7 @@ def describe_disk(args, source, filesystem, disk, health, version, plan, details
 
 
 def make_metadata(args, version, plan):
+    requested = list(getattr(args, "only_items", []))
     return {
         "script_version": SCRIPT_VERSION,
         "script_sha256": os.environ.get("FIO_BENCH_SCRIPT_SHA256", ""),
@@ -1071,8 +1138,10 @@ def make_metadata(args, version, plan):
         "randrepeat": args.profile == "compare",
         "randseed_by_round": list(range(1, args.repeats + 1)) if args.profile == "compare" else None,
         "directions_in_order": [direction for direction, _ in DIRECTIONS],
-        "workloads_in_order": [asdict(workload) for workload in WORKLOADS] if any(case.group == "core" for case in plan) else [],
+        "workloads_in_order": [asdict(workload) for workload in selected_workloads(plan)],
         "tests": [asdict(case) for case in plan],
+        "selection": {"custom": bool(requested), "requested": requested,
+                      "tests": [case.name for case in plan]},
         "read_only": False,
         "write_budget_bytes": args.write_budget,
     }
@@ -1480,17 +1549,19 @@ def print_details(summary, repeats):
                   f"{format_iops(iops['max'])}（{repeats} 轮）")
 
 
-def print_report(summary, color, width):
+def print_report(summary, plan, color, width):
     cell_width, group_size = table_layout(width)
     separator = styled("│", CYAN, color)
-    for start in range(0, len(WORKLOADS), group_size):
-        group = WORKLOADS[start:start + group_size]
+    workloads = selected_workloads(plan)
+    directions = selected_directions(plan, "core")
+    for start in range(0, len(workloads), group_size):
+        group = workloads[start:start + group_size]
         scales = [max(result_value(summary, workload.job_name(direction), "mb_s") or 0
-                      for direction, _ in DIRECTIONS) for workload in group]
+                      for direction, _ in directions) for workload in group]
         headings = [f"{pad(workload.title, cell_width - 6)}{'IOPS':>5} " for workload in group]
         heading = pad("FIO 测试", TABLE_LABEL_WIDTH) + separator.join(headings)
         print(styled(heading, BOLD + CYAN, color))
-        for direction, label in DIRECTIONS:
+        for direction, label in directions:
             cells = (speed_cell(summary.get(workload.job_name(direction)), workload, scale, cell_width, color)
                      for workload, scale in zip(group, scales))
             print(styled(pad(label, TABLE_LABEL_WIDTH), CYAN, color) + separator.join(cells))
@@ -1568,33 +1639,42 @@ def print_speed_pairs(headings, rows, width, color):
         print("│".join(cells).rstrip())
 
 
-def print_block_speeds(summary, width, color):
+def print_block_speeds(summary, plan, width, color):
+    selected = {case.name for case in plan if case.group == "sweep"}
+    directions = selected_directions(plan, "sweep")
+    blocks = [block for block in SWEEP_BLOCKS
+              if f"SWEEP{block}_READ" in selected or f"SWEEP{block}_WRITE" in selected]
     rows = []
-    for block in SWEEP_BLOCKS:
+    for block in blocks:
         pair = tuple(result_value(summary, f"SWEEP{block}_{direction.upper()}", "mb_s")
-                     for direction, _ in DIRECTIONS)
+                     for direction, _ in directions)
         rows.append((format_size(block), pair, ""))
-    print_speed_pairs(("每次大小", "读取", "写入"), rows, width, color)
+    print_speed_pairs(("每次大小", *(label.rstrip(":") for _, label in directions)), rows, width, color)
 
 
-def print_sustained_speeds(edges, width, color):
+def print_sustained_speeds(edges, plan, width, color):
     rows = []
-    for direction, label in (("read", "读取"), ("write", "写入")):
+    for direction, label in selected_directions(plan, "sustained"):
         pair = edges.get(direction)
         if pair is None:
-            rows.append((label, (None, None), "样本不足"))
+            rows.append((label.rstrip(":"), (None, None), "样本不足"))
             continue
         first, last = pair
         trend = ""
         if first:
             change = round(100 * (last / first - 1), 1)
             trend = f"{'上升' if change > 0 else '下降'} {abs(change):.1f}%" if change else "首尾基本相同"
-        rows.append((label, pair, trend))
+        rows.append((label.rstrip(":"), pair, trend))
     print_speed_pairs(("操作", "开头", "结尾"), rows, width, color)
 
 
-def print_database_results(summary, width, color):
-    tests = (("DB_MIX_READ", "混合读取"), ("DB_MIX_WRITE", "混合写入"), ("DB_SYNC", "同步写入"))
+def print_database_results(summary, plan, width, color):
+    selected = {case.name for case in plan if case.group == "db"}
+    tests = []
+    if "DB_MIX" in selected:
+        tests.extend((("DB_MIX_READ", "混合读取"), ("DB_MIX_WRITE", "混合写入")))
+    if "DB_SYNC" in selected:
+        tests.append(("DB_SYNC", "同步写入"))
     rows = [(key, label, summary.get(key, {})) for key, label in tests]
     scale = max((metrics.get("mb_s", {}).get("median", 0) for _, _, metrics in rows), default=0)
     headings = ("测试项目", "吞吐 MB/s", "IOPS", "P99 完成 / 同步")
@@ -1702,6 +1782,9 @@ def recorded_plan(metadata):
 
 def main():
     args = parse_args()
+    if args.list_tests:
+        print_test_choices(args, build_plan(args))
+        return
     if args.check_space or not args.diff:
         directories = system_test_directories()
         target = directories[0]
@@ -1781,16 +1864,16 @@ def main():
     numbers = iter("三四五六七八" if overview else "一二三四五六")
     if "core" in groups:
         section(next(numbers), "FIO 读写测评", color)
-        print_report(summary, color, width)
+        print_report(summary, plan, color, width)
     if "sweep" in groups:
         section(next(numbers), "不同块大小 · 顺序 Q4 · MB/s", color, spaced=not overview)
-        print_block_speeds(summary, width, color)
+        print_block_speeds(summary, plan, width, color)
     if "sustained" in groups:
         section(next(numbers), "长时间读写 · 首尾平均 · MB/s", color, spaced=not overview)
-        print_sustained_speeds(sustained_edges(plan, traces), width, color)
+        print_sustained_speeds(sustained_edges(plan, traces), plan, width, color)
     if "db" in groups:
         section(next(numbers), "数据库式读写与保存 · 4 KiB · 混合 70/30", color, spaced=not overview)
-        print_database_results(summary, width, color)
+        print_database_results(summary, plan, width, color)
     if "core" in groups and (args.details or args.repeats > 1):
         section(next(numbers), "每轮吞吐与 IOPS 范围", color)
         print_details(summary, args.repeats)

@@ -19,6 +19,7 @@ function currentReportId(){const token=new URLSearchParams(location.search).get(
 function reportUrl(id){return `${location.origin}${location.pathname}?r=${reportToken(id)}`}
 const svgNS='http://www.w3.org/2000/svg';
 const profiles={quick:'快测',compare:'复测',sweep:'块大小扫描',sustained:'持续吞吐',db:'数据库 I/O',deep:'完整深测'};
+function profileLabel(metadata){const base=profiles[metadata.profile]||metadata.profile;return metadata.selection?.custom?`${base} · 自选 ${(metadata.selection.tests||[]).length} 项`:base}
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}
 function section(title){const panel=node('section',undefined,'panel');panel.append(node('h2',title));root.append(panel);return panel}
 function svgEl(tag,attrs={},text){const el=document.createElementNS(svgNS,tag);for(const [key,value] of Object.entries(attrs))el.setAttribute(key,String(value));if(text!==undefined)el.textContent=text;return el}
@@ -40,16 +41,17 @@ function markdownReport(data,records){
  const wrap=(value,size)=>{const lines=[];let current='';for(const ch of String(value)){if(visibleWidth(current+ch)>size){const space=current.lastIndexOf(' ');if(space>0){lines.push(current.slice(0,space));current=current.slice(space+1)}else{lines.push(current);current=''}}current+=ch}lines.push(current);return lines};
  const field=row=>wrap((row.values||[]).join(' · ')||'—',width-16).map((part,i)=>`${i?' '.repeat(16):color(pad(row.label+'：',16),'96')}${color(part,'92')}`).join('\n');
  const line='+'.repeat(width),ip=rows.find(row=>row.label==='公网 IP')?.values?.[0],title=ip?`FIO 磁盘性能报告：${ip}`:'FIO 磁盘性能报告';
- const out=['```ansi',line,center(title,color('FIO 磁盘性能报告','1;37')+(ip?color(`：${ip}`,'1;96'):'')),center('https://github.com/laozig/fio-bench',color('https://github.com/laozig/fio-bench','4;37')),center('bash <(curl -fsSL https://laozig.github.io/fio-bench/run)'),center(`${stamp} 北京时间 · 版本 ${version}`),center(`${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 未知'} · ${m.repeats} 轮`),line,color('一、设备与配置','1;37')];
+  const out=['```ansi',line,center(title,color('FIO 磁盘性能报告','1;37')+(ip?color(`：${ip}`,'1;96'):'')),center('https://github.com/laozig/fio-bench',color('https://github.com/laozig/fio-bench','4;37')),center('bash <(curl -fsSL https://laozig.github.io/fio-bench/run)'),center(`${stamp} 北京时间 · 版本 ${version}`),center(`${profileLabel(m)} · ${m.fio_version||'fio 未知'} · ${m.repeats} 轮`),line,color('一、设备与配置','1;37')];
  let hardware=false;
  for(const row of rows.filter(row=>!diskOverviewLabels.has(row.label))){if(row.label==='BIOS'&&!hardware){out.push('');hardware=true}out.push(field(row))}
  out.push('',color('磁盘与测试配置','1;37'));
  for(const row of rows.filter(row=>diskOverviewLabels.has(row.label)))out.push(field(row));
- const workloads=m.workloads_in_order||[],labelWidth=8,speedWidth=10,iopsWidth=5,cellWidth=16,separator=' |';
+  const workloads=m.workloads_in_order||[],coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`])),coreDirections=new Set((m.tests||[]).filter(test=>coreKeys.has(test.name)).map(test=>test.rw.toUpperCase().replace('RAND',''))),labelWidth=8,speedWidth=10,iopsWidth=5,cellWidth=16,separator=' |';
+  let sectionNumber=1;const sectionTitle=title=>`${'一二三四五六七八九十'[sectionNumber++]||sectionNumber}、${title}`;
  if(workloads.length){
-  out.push('',color('二、FIO 读写测评','1;37'));
+   out.push('',color(sectionTitle('FIO 读写测评'),'1;37'));
   out.push(color(pad('FIO测试:',labelWidth),'96')+workloads.map(w=>color(pad(w.title,speedWidth)+' '+pad('IOPS',iopsWidth,true),'96')).join(separator));
-  for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']]){
+   for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']].filter(([direction])=>coreDirections.has(direction))){
    const cells=workloads.map(w=>{
     const metric=data.summary[`${w.key}_${direction}`];if(!metric)return pad('—',cellWidth);
     const speed=Number(metric.mb_s?.median)||0,other=Number(data.summary[`${w.key}_${direction==='READ'?'WRITE':'READ'}`]?.mb_s?.median)||0,scale=Math.max(speed,other,1),thresholds=w.thresholds||[];
@@ -67,25 +69,24 @@ function markdownReport(data,records){
  };
  const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
  if(sweep.length){
-  out.push('',color('三、不同块大小 · 顺序 Q4 · MB/s','1;37'),color(pad('块大小',12)+pad('读取',30)+'写入','96'));
+   out.push('',color(sectionTitle('不同块大小 · 顺序 Q4 · MB/s'),'1;37'),color(pad('块大小',12)+pad('读取',30)+'写入','96'));
   const blocks=[...new Set(sweep.map(r=>r.key.match(/^SWEEP(\d+)_/)?.[1]).filter(Boolean))],max=Math.max(...sweep.map(r=>Number(r.metrics.mb_s?.median)||0),1);
   for(const block of blocks){const name=block==='1048576'?'1 MiB':`${Number(block)/1024} KiB`,read=sweep.find(r=>r.key===`SWEEP${block}_READ`),write=sweep.find(r=>r.key===`SWEEP${block}_WRITE`);out.push(color(pad(name,12),'96')+numericBar(read?.metrics.mb_s?.median,max)+numericBar(write?.metrics.mb_s?.median,max))}
  }
  const traces=Object.entries(data.traces||{}).filter(([key,value])=>key.startsWith('LONG_')&&Array.isArray(value)&&value.length).map(([key,series])=>({key,edge:traceEdges(series)}));
  if(traces.length){
-  out.push('',color('四、持续读写 · 首尾平均 MB/s','1;37'),color(pad('操作',10)+pad('开头',24)+pad('结尾',24)+'变化','96'));
+   out.push('',color(sectionTitle('持续读写 · 首尾平均 MB/s'),'1;37'),color(pad('操作',10)+pad('开头',24)+pad('结尾',24)+'变化','96'));
   const scale=Math.max(...traces.flatMap(({edge})=>edge||[]),1);
   for(const {key,edge} of traces){const start=edge?.[0],end=edge?.[1],change=start?(end/start-1)*100:0;out.push(pad(key.endsWith('READ')?'读取':'写入',10)+numericBar(start,scale,10,24)+numericBar(end,scale,10,24)+(start===undefined?'样本不足':`${change>=0?'上升':'下降'} ${Math.abs(change).toFixed(1)}%`))}
  }
  const db=records.filter(r=>r.key.startsWith('DB_'));
  if(db.length){
-  out.push('',color('五、数据库式读写与保存 · 4 KiB · 混合 70/30','1;37'),color(pad('测试项目',14)+pad('吞吐 MB/s',26)+pad('IOPS',10)+'P99 完成 / 同步','96'));
+   out.push('',color(sectionTitle('数据库式读写与保存 · 4 KiB · 混合 70/30'),'1;37'),color(pad('测试项目',14)+pad('吞吐 MB/s',26)+pad('IOPS',10)+'P99 完成 / 同步','96'));
   const scale=Math.max(...db.map(r=>Number(r.metrics.mb_s?.median)||0),1);
   for(const r of db){const label=r.key==='DB_SYNC'?'同步写入':r.key.endsWith('READ')?'混合读取':'混合写入',p99=r.key==='DB_SYNC'?r.metrics.sync_p99_ms?.median:r.metrics.p99_ms?.median;out.push(pad(label,14)+numericBar(r.metrics.mb_s?.median,scale,12,26)+pad(fmtIops(r.metrics.iops?.median),10)+`${r.key==='DB_SYNC'?'同步':'完成'} ${fmt(p99,3)} ms`)}
  }
- const coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`]));
  const other=records.filter(r=>!coreKeys.has(r.key)&&!r.key.startsWith('SWEEP')&&!r.key.startsWith('DB_')&&!r.key.startsWith('LONG_'));
- if(other.length){out.push('',color('六、其他磁盘测试','1;37'));for(const r of other)out.push(field({label:r.label,values:[`${fmt(r.metrics.mb_s?.median,2)} MB/s · ${fmtIops(r.metrics.iops?.median)} IOPS`]}))}
+  if(other.length){out.push('',color(sectionTitle('其他磁盘测试'),'1;37'));for(const r of other)out.push(field({label:r.label,values:[`${fmt(r.metrics.mb_s?.median,2)} MB/s · ${fmtIops(r.metrics.iops?.median)} IOPS`]}))}
  out.push('',field({label:'测试完成',values:[`${(m.tests||[]).length} 项 · ${(Number(data.elapsed_seconds)||0).toFixed(1)} 秒`]}),field({label:'逻辑写入',values:[bytes(data.logical_bytes_written)]}),color('测试结果受虚拟化、宿主机负载和存储策略影响。','37'),line,'```','',`网页报告：[点击查看 SVG 报告](${link})`);
  return out.join('\n')
 }
@@ -109,7 +110,7 @@ function renderReport(data,records){
  y+=21;svgText(svg,width/2,y,'https://github.com/laozig/fio-bench','sub',{ 'text-anchor':'middle'});
  y+=19;svgText(svg,width/2,y,'bash <(curl -fsSL https://laozig.github.io/fio-bench/run)','sub',{ 'text-anchor':'middle'});
  y+=19;svgText(svg,width/2,y,`${stamp} 北京时间 · 版本 ${version}`,'sub',{ 'text-anchor':'middle'});
- y+=19;svgText(svg,width/2,y,`${profiles[m.profile]||m.profile} · ${m.fio_version||'fio 版本未知'} · ${m.repeats} 轮 · ${m.ioengine}${m.direct?' / Direct I/O':''} · ${(m.tests||[]).length} 项测试`,'sub',{ 'text-anchor':'middle'});y+=12;rule();
+  y+=19;svgText(svg,width/2,y,`${profileLabel(m)} · ${m.fio_version||'fio 版本未知'} · ${m.repeats} 轮 · ${m.ioengine}${m.direct?' / Direct I/O':''} · ${(m.tests||[]).length} 项测试`,'sub',{ 'text-anchor':'middle'});y+=12;rule();
  heading('一、设备环境');
  let currentGroup='';const groups={'容器/虚拟化':'系统信息',架构:'系统信息','操作系统/内核':'系统信息',系统:'系统信息','系统状态':'系统信息',进程:'系统信息',区域设置:'系统信息','公网 IP':'系统信息',BIOS:'硬件信息',芯片组:'硬件信息',声卡:'硬件信息',网卡:'硬件信息',CPU:'硬件信息','CPU 状态':'硬件信息','CPU 缓存':'硬件信息',指令集:'硬件信息',显卡:'硬件信息',内存:'硬件信息','内存线索':'硬件信息',Sysbench:'硬件信息','CPU 测速':'硬件信息','内存测速':'硬件信息',磁盘:'磁盘信息','测试设备':'磁盘信息','磁盘型号':'磁盘信息','磁盘接口':'磁盘信息','磁盘空间':'磁盘信息',占用率:'磁盘信息','磁盘健康':'磁盘信息','扇区大小':'磁盘信息','I/O 调度':'磁盘信息','写入缓存':'磁盘信息','旋转标志':'磁盘信息','TRIM/discard':'磁盘信息','Inode 使用':'磁盘信息','测试配置':'测试配置','测试计划':'测试配置','I/O 引擎':'测试配置'};
  const diskLabels=new Set(['磁盘','测试设备','磁盘型号','磁盘接口','磁盘空间','占用率','磁盘健康','扇区大小','I/O 调度','写入缓存','旋转标志','TRIM/discard','Inode 使用','测试配置','测试计划','I/O 引擎','同步写项','限写预算']);
@@ -117,19 +118,19 @@ function renderReport(data,records){
  for(const row of overviewRows.filter(item=>!diskLabels.has(item.label))){const group=groups[row.label]||'硬件信息';if(group!==currentGroup){y+=8;svgText(svg,54,y,group,'group-title');y+=21;currentGroup=group}const value=(row.values||[]).join(' · ')||'—';svgText(svg,54,y,row.label,'label');svgText(svg,206,y,value,'body');y+=25}
  heading('二、磁盘与测试配置');currentGroup='';
  for(const row of overviewRows.filter(item=>diskLabels.has(item.label))){const group=groups[row.label]||'测试配置';if(group!==currentGroup){y+=8;svgText(svg,54,y,group,'group-title');y+=21;currentGroup=group}const value=(row.values||[]).join(' · ')||'—';svgText(svg,54,y,row.label,'label');if(row.label==='占用率'){const percent=Number.parseFloat(value)||0;svgText(svg,206,y,`${percent.toFixed(0)}%`,'body');svg.append(svgEl('rect',{x:280,y:y-10,width:360,height:12,rx:6,class:'track'}));svg.append(svgEl('rect',{x:280,y:y-10,width:360*percent/100,height:12,rx:6,class:'speed-bar'}))}else svgText(svg,206,y,value,'body');y+=25}
- let sectionNumber=3;heading(`${sectionNumber++}、FIO 读写测评`);
- const workloads=m.workloads_in_order||[],left=250,cellW=205;
+  let sectionNumber=3;
+  const workloads=m.workloads_in_order||[],coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`])),coreDirections=new Set((m.tests||[]).filter(test=>coreKeys.has(test.name)).map(test=>test.rw.toUpperCase().replace('RAND',''))),left=250,cellW=205;
  if(workloads.length){
+   heading(`${sectionNumber++}、FIO 读写测评`);
   svg.append(svgEl('rect',{x:42,y:y-19,width:width-84,height:36,rx:6,fill:'#17283d'}));svgText(svg,54,y+4,'FIO 测试','table-head');
   workloads.forEach((w,i)=>{const x=left+i*cellW;svgText(svg,x,y+4,w.title,'table-head');svgText(svg,x+175,y+4,'IOPS','table-head',{ 'text-anchor':'end'})});
   y+=38;
-  for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']]){
+   for(const [direction,label] of [['READ','读取:'],['WRITE','写入:']].filter(([direction])=>coreDirections.has(direction))){
    svg.append(svgEl('rect',{x:42,y:y-17,width:width-84,height:34,fill:direction==='READ'?'#0d1928':'#111f30'}));svgText(svg,54,y+5,label,'label');
    workloads.forEach((w,i)=>{const metric=data.summary[`${w.key}_${direction}`],x=left+i*cellW,speed=Number(metric?.mb_s?.median)||0,other=Number(data.summary[`${w.key}_${direction==='READ'?'WRITE':'READ'}`]?.mb_s?.median)||0,max=Math.max(speed,other,1),barWidth=176,thresholds=w.thresholds||[],level=speed>=(thresholds[1]||Infinity)?'tier-high':speed>=(thresholds[0]||Infinity)?'tier-mid':'tier-low';const speedText=metric?fmtSpeed(speed):'—',iopsText=metric?fmtIops(metric.iops?.median):'';svg.append(svgEl('rect',{x,y:y-10,width:barWidth,height:18,rx:3,fill:'#25364a'}));if(metric)svg.append(svgEl('rect',{x,y:y-10,width:barWidth*speed/max,height:18,rx:3,class:level}));svgText(svg,x,y+5,speedText,'metric');svgText(svg,x+174,y+5,iopsText,'metric',{ 'text-anchor':'end'})});y+=38;
   }
   y+=8;
  }
- const coreKeys=new Set(workloads.flatMap(w=>[`${w.key}_READ`,`${w.key}_WRITE`]));
  const sweep=records.filter(r=>r.key.startsWith('SWEEP'));
  if(sweep.length){
   heading(`${sectionNumber++}、不同块大小 · 顺序 Q4 · MB/s`);svgText(svg,54,y,'每次大小','table-head');svgText(svg,270,y,'读取','table-head');svgText(svg,650,y,'写入','table-head');y+=24;
